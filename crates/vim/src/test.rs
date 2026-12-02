@@ -16,7 +16,7 @@ use editor::{
 use futures::StreamExt;
 #[cfg(target_os = "windows")]
 use gpui::AppContext as _;
-use gpui::{KeyBinding, Modifiers, MouseButton, TestAppContext, px};
+use gpui::{KeyBinding, Modifiers, MouseButton, TestAppContext, UpdateGlobal as _, px};
 use itertools::Itertools;
 use language::{CursorShape, Language, LanguageConfig, Point};
 pub use neovim_backed_test_context::*;
@@ -2311,6 +2311,122 @@ async fn test_find_multibyte(cx: &mut gpui::TestAppContext) {
     cx.shared_state()
         .await
         .assert_eq(r#"<label for="guests">ˇo</label>"#);
+}
+
+#[gpui::test]
+async fn test_flash_jump_searches_both_sides_of_the_cursor(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.set_state("alpha\nalgae\nˇmiddle\nALPINE", Mode::Normal);
+
+    cx.simulate_keystrokes("f a l s");
+    cx.assert_state("alpha\nˇalgae\nmiddle\nALPINE", Mode::Normal);
+
+    cx.simulate_keystrokes("f shift-a shift-l enter");
+    cx.assert_state("alpha\nalgae\nmiddle\nˇALPINE", Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_flash_jump_uses_multi_letter_labels(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.simulate_resize(gpui::size(px(800.), px(500.)));
+    let row = "x ".repeat(7) + "x\n";
+    let text = format!("origin\n{}", row.repeat(8));
+    let initial = format!("ˇ{text}");
+    cx.set_state(&initial, Mode::Normal);
+
+    cx.simulate_keystrokes("f x a");
+    cx.assert_state(&initial, Mode::Normal);
+
+    cx.simulate_keystrokes("backspace s");
+    cx.assert_state(&initial, Mode::Normal);
+
+    cx.simulate_keystrokes("a");
+    // The first group has 52 labels. "sa" selects the next match.
+    let target = "origin\n".len() + 6 * row.len() + 4 * "x ".len();
+    let mut expected = text;
+    expected.insert(target, 'ˇ');
+    cx.assert_state(&expected, Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_flash_jump_can_select_when_every_letter_continues_the_query(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.simulate_resize(gpui::size(px(1000.), px(500.)));
+    let text = ('a'..='z')
+        .map(|suffix| format!("x{suffix}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    cx.set_state(&format!("ˇorigin\n{text}"), Mode::Normal);
+
+    cx.simulate_keystrokes("f x tab a");
+    cx.assert_state(&format!("origin\nˇ{text}"), Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_flash_jump_backspace_and_escape(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.set_state("fox\nfob\nˇorigin", Mode::Normal);
+
+    cx.simulate_keystrokes("f f o x backspace s");
+    cx.assert_state("fox\nˇfob\norigin", Mode::Normal);
+
+    cx.simulate_keystrokes("f f o escape l");
+    cx.assert_state("fox\nfˇob\norigin", Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_flash_jump_can_be_rebound(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.update(|_, cx| {
+        let mut bindings = settings::KeymapFile::load_panic_on_failure(
+            r#"[{
+                "context": "VimControl && vim_mode == normal && !menu",
+                "bindings": { "f": null, "alt-f": "vim::FlashJump" }
+            }]"#,
+            cx,
+        );
+        for binding in &mut bindings {
+            binding.set_meta(settings::KeybindSource::User.meta());
+        }
+        cx.bind_keys(bindings);
+    });
+    cx.set_state("ˇstart\nmatch", Mode::Normal);
+
+    cx.simulate_keystrokes("f m enter escape");
+    cx.assert_state("ˇstart\nmatch", Mode::Normal);
+
+    cx.simulate_keystrokes("alt-f m enter");
+    cx.assert_state("start\nˇmatch", Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_flash_jump_ignores_matches_outside_the_viewport(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.all_languages.defaults.soft_wrap =
+                    Some(language::language_settings::SoftWrap::None);
+            });
+        });
+    });
+    cx.simulate_resize(gpui::size(px(550.), px(300.)));
+
+    let rest = format!(
+        "needle {} needle{}needle",
+        "x".repeat(300),
+        "\n".repeat(100)
+    );
+    let initial = format!("ˇstart\n{rest}");
+    cx.set_state(&initial, Mode::Normal);
+
+    cx.simulate_keystrokes("f n e s escape");
+    cx.assert_state(&initial, Mode::Normal);
+
+    cx.simulate_keystrokes("f n e a");
+    cx.assert_state(&format!("start\nˇ{rest}"), Mode::Normal);
 }
 
 #[perf]

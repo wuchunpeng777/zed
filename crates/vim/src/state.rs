@@ -165,6 +165,7 @@ pub enum Operator {
         replaced_char: Option<char>,
     },
     HelixSurroundDelete,
+    FlashJump,
     HelixJump {
         behaviour: HelixJumpBehaviour,
         first_char: Option<char>,
@@ -1115,6 +1116,7 @@ impl Operator {
             Operator::HelixMatch => "helix_m",
             Operator::HelixNext { .. } => "helix_next",
             Operator::HelixPrevious { .. } => "helix_previous",
+            Operator::FlashJump => "flash_jump",
             Operator::HelixJump { .. } => "gw",
             Operator::HelixSurroundAdd => "helix_ms",
             Operator::HelixSurroundReplace { .. } => "helix_mr",
@@ -1175,7 +1177,8 @@ impl Operator {
                 target: Some(_), ..
             }
             | Operator::DeleteSurrounds
-            | Operator::HelixJump { .. } => true,
+            | Operator::HelixJump { .. }
+            | Operator::FlashJump => true,
             Operator::Change
             | Operator::Delete
             | Operator::Yank
@@ -1247,7 +1250,8 @@ impl Operator {
             | Operator::RecordRegister
             | Operator::ReplayRegister
             | Operator::HelixMatch
-            | Operator::HelixJump { .. } => false,
+            | Operator::HelixJump { .. }
+            | Operator::FlashJump => false,
         }
     }
 }

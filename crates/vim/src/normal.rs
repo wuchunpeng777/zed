@@ -1942,6 +1942,16 @@ mod test {
     #[gpui::test]
     async fn test_f_and_t_smartcase(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
+        cx.update(|_, cx| {
+            cx.bind_keys([KeyBinding::new(
+                "alt-f",
+                crate::PushFindForward {
+                    before: false,
+                    multiline: false,
+                },
+                Some("VimControl && vim_mode == normal && !menu"),
+            )]);
+        });
         cx.update_global(|store: &mut SettingsStore, cx| {
             store.update_user_settings(cx, |s| {
                 s.vim.get_or_insert_default().use_smartcase_find = Some(true);
@@ -1949,7 +1959,7 @@ mod test {
         });
 
         cx.assert_binding(
-            "f p",
+            "alt-f p",
             indoc! {"ˇfmt.Println(\"Hello, World!\")"},
             Mode::Normal,
             indoc! {"fmt.ˇPrintln(\"Hello, World!\")"},

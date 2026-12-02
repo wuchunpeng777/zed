@@ -3508,7 +3508,7 @@ mod test {
             "
         });
 
-        cx.simulate_keystrokes("j j j j f r");
+        cx.simulate_keystrokes("j j j j t a");
         cx.assert_excerpts_with_selections(indoc! {"
             [EXCERPT]
             111

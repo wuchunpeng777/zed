@@ -1047,7 +1047,7 @@ pub struct Editor {
     highlight_order: usize,
     highlighted_rows: TypeIdHashMap<Vec<RowHighlight>>,
     background_highlights: HashMap<HighlightKey, BackgroundHighlight>,
-    navigation_overlays: HashMap<NavigationOverlayKey, Arc<[NavigationTargetOverlay]>>,
+    navigation_overlays: HashMap<NavigationOverlayKey, NavigationOverlaySet>,
     gutter_highlights: TypeIdHashMap<GutterHighlight>,
     allow_git_diff_scrollbar_markers: bool,
     scrollbar_marker_state: ScrollbarMarkerState,
@@ -1293,6 +1293,12 @@ pub struct NavigationOverlayLabel {
     pub text_color: Hsla,
     pub x_offset: Pixels,
     pub scale_factor: f32,
+}
+
+#[derive(Clone)]
+pub(crate) struct NavigationOverlaySet {
+    pub overlays: Arc<[NavigationTargetOverlay]>,
+    pub badge_background: Option<Hsla>,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq)]
@@ -4138,6 +4144,14 @@ impl Editor {
             ..display_snapshot
                 .clip_point(target_end, Bias::Right)
                 .to_point(display_snapshot)
+    }
+
+    /// Returns the display ranges within the most recent laid-out viewport.
+    /// Columns are UTF-8 byte offsets in the rendered rows.
+    pub fn visible_text_ranges(&self) -> Vec<Range<DisplayPoint>> {
+        self.last_position_map
+            .as_ref()
+            .map_or_else(Vec::new, |position_map| position_map.visible_text_ranges())
     }
 
     pub fn display_cursor_names(
@@ -9928,6 +9942,27 @@ impl Editor {
         overlays: Vec<NavigationTargetOverlay>,
         cx: &mut Context<Self>,
     ) {
+        self.set_navigation_overlay_set(key, overlays, None, cx);
+    }
+
+    /// Displays labels as badges after their targets without affecting text layout.
+    pub fn set_navigation_overlays_with_background(
+        &mut self,
+        key: NavigationOverlayKey,
+        overlays: Vec<NavigationTargetOverlay>,
+        background: Hsla,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_navigation_overlay_set(key, overlays, Some(background), cx);
+    }
+
+    fn set_navigation_overlay_set(
+        &mut self,
+        key: NavigationOverlayKey,
+        overlays: Vec<NavigationTargetOverlay>,
+        badge_background: Option<Hsla>,
+        cx: &mut Context<Self>,
+    ) {
         let buffer_snapshot = self.buffer.read(cx).snapshot(cx);
         let mut covered_text_ranges = overlays
             .iter()
@@ -9958,7 +9993,13 @@ impl Editor {
         if overlays.is_empty() {
             self.navigation_overlays.remove(&key);
         } else {
-            self.navigation_overlays.insert(key, Arc::from(overlays));
+            self.navigation_overlays.insert(
+                key,
+                NavigationOverlaySet {
+                    overlays: overlays.into(),
+                    badge_background,
+                },
+            );
         }
 
         cx.notify();
@@ -9976,7 +10017,7 @@ impl Editor {
 
     pub(crate) fn navigation_overlay_sets(
         &self,
-    ) -> &HashMap<NavigationOverlayKey, Arc<[NavigationTargetOverlay]>> {
+    ) -> &HashMap<NavigationOverlayKey, NavigationOverlaySet> {
         &self.navigation_overlays
     }
 

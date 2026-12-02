@@ -6,6 +6,7 @@ mod test;
 mod change_list;
 mod command;
 mod digraph;
+mod flash;
 mod helix;
 mod indent;
 mod insert;
@@ -516,6 +517,7 @@ pub(crate) struct Vim {
     pub exit_temporary_mode: bool,
 
     operator_stack: Vec<Operator>,
+    flash_jump: Option<flash::FlashJumpState>,
     pub(crate) replacements: Vec<(Range<editor::Anchor>, String)>,
 
     pub(crate) stored_visual_mode: Option<(Mode, Vec<bool>)>,
@@ -585,6 +587,7 @@ impl Vim {
             temp_mode: false,
             exit_temporary_mode: false,
             operator_stack: Vec::new(),
+            flash_jump: None,
             replacements: Vec::new(),
 
             stored_visual_mode: None,
@@ -1001,6 +1004,7 @@ impl Vim {
             visual::register(editor, cx);
             change_list::register(editor, cx);
             digraph::register(editor, cx);
+            flash::register(editor, cx);
 
             if editor.is_focused(window) {
                 cx.defer_in(window, |vim, window, cx| {
@@ -1011,6 +1015,7 @@ impl Vim {
     }
 
     fn deactivate(editor: &mut Editor, cx: &mut Context<Editor>) {
+        flash::clear_overlays(editor, cx);
         editor.set_cursor_shape(
             EditorSettings::get_global(cx)
                 .cursor_shape
@@ -1038,14 +1043,18 @@ impl Vim {
         cx: &mut Context<Vim>,
         f: impl Fn(&mut Vim, &A, &mut Window, &mut Context<Vim>) + 'static,
     ) {
-        let subscription = editor.register_action(cx.listener(move |vim, action, window, cx| {
-            if !Vim::globals(cx).dot_replaying {
-                if vim.status_label.take().is_some() {
-                    cx.notify();
+        let subscription =
+            editor.register_action(cx.listener(move |vim, action: &A, window, cx| {
+                if !flash::is_input_action(action) {
+                    if vim.flash_jump.is_some() {
+                        vim.clear_operator(window, cx);
+                    }
+                    if !Vim::globals(cx).dot_replaying && vim.status_label.take().is_some() {
+                        cx.notify();
+                    }
                 }
-            }
-            f(vim, action, window, cx);
-        }));
+                f(vim, action, window, cx);
+            }));
         cx.on_release(|_, _| drop(subscription)).detach();
     }
 
@@ -1101,6 +1110,9 @@ impl Vim {
             if action.name().starts_with("vim::") {
                 return;
             }
+            if self.flash_jump.is_some() {
+                self.clear_operator(window, cx);
+            }
         } else if window.has_pending_keystrokes() || keystroke_event.keystroke.is_ime_in_progress()
         {
             return;
@@ -1150,6 +1162,9 @@ impl Vim {
             EditorEvent::Focused => self.focused(true, window, cx),
             EditorEvent::Blurred => self.blurred(window, cx),
             EditorEvent::SelectionsChanged { local: true } => {
+                if self.flash_jump.is_some() {
+                    self.clear_operator(window, cx);
+                }
                 self.local_selections_changed(window, cx);
             }
             EditorEvent::InputIgnored { text } => {
@@ -1166,7 +1181,17 @@ impl Vim {
             EditorEvent::TransactionUndone { transaction_id } => {
                 self.transaction_undone(transaction_id, window, cx)
             }
-            EditorEvent::Edited { .. } => self.push_to_change_list(window, cx),
+            EditorEvent::BufferEdited | EditorEvent::ScrollPositionChanged { .. }
+                if self.flash_jump.is_some() =>
+            {
+                self.clear_operator(window, cx);
+            }
+            EditorEvent::Edited { .. } => {
+                if self.flash_jump.is_some() {
+                    self.clear_operator(window, cx);
+                }
+                self.push_to_change_list(window, cx);
+            }
             EditorEvent::FocusedIn => self.sync_vim_settings(window, cx),
             EditorEvent::CursorShapeChanged => self.cursor_shape_changed(window, cx),
             EditorEvent::PushedToNavHistory {
@@ -1229,6 +1254,7 @@ impl Vim {
         let prior_tx = self.current_tx;
         self.last_mode = last_mode;
         self.mode = mode;
+        self.clear_flash_jump(cx);
         self.operator_stack.clear();
         self.selected_register.take();
         self.cancel_running_command(window, cx);
@@ -1403,7 +1429,7 @@ impl Vim {
                     match operator {
                         // Vim jump labels are transient navigation, so keep the
                         // user's normal cursor shape while waiting for the label.
-                        Operator::HelixJump { .. } => cursor_shape.normal,
+                        Operator::HelixJump { .. } | Operator::FlashJump => cursor_shape.normal,
 
                         // Navigation operators -> Block cursor
                         Operator::FindForward { .. }
@@ -1504,6 +1530,9 @@ impl Vim {
 
         if let Some(active_operator) = active_operator {
             if active_operator.is_waiting(self.mode) {
+                if matches!(active_operator, Operator::FlashJump) {
+                    operator_id = active_operator.id();
+                }
                 if matches!(active_operator, Operator::Literal { .. }) {
                     mode = "literal".to_string();
                 } else {
@@ -1802,6 +1831,7 @@ impl Vim {
     }
 
     fn clear_operator(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_flash_jump(cx);
         if matches!(self.active_operator(), Some(Operator::HelixJump { .. })) {
             self.clear_helix_jump_ui(window, cx);
         }
@@ -2056,6 +2086,7 @@ impl Vim {
         }
 
         match self.active_operator() {
+            Some(Operator::FlashJump) => self.flash_jump_input(&text, window, cx),
             Some(Operator::FindForward { before, multiline }) => {
                 let find = Motion::FindForward {
                     before,

@@ -269,6 +269,12 @@
     },
   },
   {
+    "context": "VimControl && vim_mode == normal && !menu",
+    "bindings": {
+      "f": "vim::FlashJump",
+    },
+  },
+  {
     "context": "VimControl && VimCount",
     "bindings": {
       "0": ["vim::Number", 0],
@@ -645,6 +651,14 @@
       "ctrl-k": ["vim::PushDigraph", {}],
       "ctrl-v": ["vim::PushLiteral", {}],
       "ctrl-q": ["vim::PushLiteral", {}],
+    },
+  },
+  {
+    "context": "Editor && vim_mode == waiting && vim_operator == flash_jump",
+    "bindings": {
+      "backspace": "vim::FlashBackspace",
+      "enter": "vim::FlashConfirm",
+      "tab": "vim::FlashSelectLabel",
     },
   },
   {

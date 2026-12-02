@@ -3592,7 +3592,7 @@ mod test {
 
         let mut cx = EditorTestContext::for_editor_in(editor.clone(), cx).await;
 
-        cx.simulate_keystrokes("j j j j f {");
+        cx.simulate_keystrokes("j j j j $");
         cx.assert_excerpts_with_selections(indoc! {"
             [EXCERPT]
             fn a() {

@@ -1413,14 +1413,7 @@ impl EditorElement {
 
     fn layout_navigation_overlays(
         &self,
-        snapshot: &EditorSnapshot,
-        visible_display_row_range: Range<DisplayRow>,
-        line_layouts: &[LineWithInvisibles],
-        text_hitbox: &Hitbox,
-        content_origin: gpui::Point<Pixels>,
-        scroll_position: gpui::Point<ScrollOffset>,
-        scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
-        line_height: Pixels,
+        position_map: &PositionMap,
         window: &mut Window,
         cx: &mut App,
     ) -> Vec<NavigationOverlayPaintCommand> {
@@ -1429,7 +1422,7 @@ impl EditorElement {
             .read(cx)
             .navigation_overlay_sets()
             .iter()
-            .map(|(key, overlays)| (*key, overlays.clone()))
+            .map(|(key, overlay_set)| (*key, overlay_set.clone()))
             .collect::<Vec<_>>();
         if overlay_sets.is_empty() {
             return Vec::new();
@@ -1437,24 +1430,17 @@ impl EditorElement {
         overlay_sets.sort_by_key(|(key, _)| *key);
 
         let layout_context = NavigationOverlayLayoutContext {
-            display_snapshot: &snapshot.display_snapshot,
-            visible_display_row_range: &visible_display_row_range,
-            line_layouts,
-            text_align: self.style.text.text_align,
-            content_width: text_hitbox.size.width,
-            content_origin,
-            scroll_position,
-            scroll_pixel_position,
-            line_height,
+            position_map,
             editor_font: self.style.text.font(),
             editor_font_size: self.style.text.font_size.to_pixels(window.rem_size()),
         };
         let mut navigation_overlay_paint_commands = Vec::new();
 
-        for (_, overlays) in overlay_sets {
-            for overlay in overlays.as_ref() {
+        for (_, overlay_set) in overlay_sets {
+            for overlay in overlay_set.overlays.as_ref() {
                 Self::layout_navigation_label(
                     overlay,
+                    overlay_set.badge_background,
                     &layout_context,
                     window,
                     cx,
@@ -1463,51 +1449,141 @@ impl EditorElement {
             }
         }
 
+        let viewport = position_map.text_viewport;
+        {
+            let mut rows = BTreeMap::<_, Vec<_>>::new();
+            for command in &mut navigation_overlay_paint_commands {
+                let NavigationOverlayPaintCommand::Label(label) = command;
+                if let Some(width) = label.badge_width {
+                    rows.entry(label.origin.y).or_default().push((label, width));
+                }
+            }
+            for row in rows.values_mut() {
+                let mut width_remaining: Pixels = row.iter().map(|(_, width)| *width).sum();
+                if width_remaining > viewport.size.width {
+                    continue;
+                }
+                row.sort_by_key(|(label, _)| label.origin.x);
+                let mut left = viewport.left();
+                for (label, width) in row {
+                    // Reserve room for the remaining badges when clamping near the right edge.
+                    let rightmost_origin = (viewport.right() - width_remaining).max(left);
+                    label.origin.x = label.origin.x.clamp(left, rightmost_origin);
+                    left = label.origin.x + *width;
+                    width_remaining -= *width;
+                }
+            }
+        }
+        for command in &mut navigation_overlay_paint_commands {
+            let NavigationOverlayPaintCommand::Label(label) = command;
+            window.with_content_mask(label.content_mask, |window| {
+                label.element.prepaint_at(label.origin, window, cx);
+            });
+        }
+
         navigation_overlay_paint_commands
     }
 
     fn layout_navigation_label(
         overlay: &crate::NavigationTargetOverlay,
+        badge_background: Option<Hsla>,
         context: &NavigationOverlayLayoutContext<'_>,
         window: &mut Window,
         cx: &mut App,
         paint_commands: &mut Vec<NavigationOverlayPaintCommand>,
     ) {
         let label = &overlay.label;
-        let label_display_point = overlay
-            .target_range
-            .start
-            .to_display_point(context.display_snapshot);
+        let position_map = context.position_map;
+        let display_snapshot = &position_map.snapshot.display_snapshot;
+        let label_display_point = if badge_background.is_some() {
+            let buffer = display_snapshot.buffer_snapshot();
+            let end = overlay.target_range.end;
+            let end_point = end.to_display_point(display_snapshot);
+            let end_offset = end.to_offset(buffer);
+            if overlay.target_range.start.to_offset(buffer) < end_offset {
+                let last_character_offset =
+                    buffer.clip_offset(end_offset.saturating_sub_usize(1), Bias::Left);
+                let last_character_row = last_character_offset
+                    .to_display_point(display_snapshot)
+                    .row();
+                if last_character_row < end_point.row() {
+                    DisplayPoint::new(
+                        last_character_row,
+                        display_snapshot.line_len(last_character_row),
+                    )
+                } else {
+                    end_point
+                }
+            } else {
+                end_point
+            }
+        } else {
+            overlay
+                .target_range
+                .start
+                .to_display_point(display_snapshot)
+        };
         let label_row = label_display_point.row();
-        if !context.visible_display_row_range.contains(&label_row) {
+        if !position_map.visible_row_range.contains(&label_row) {
             return;
         }
 
-        let row_index = label_row.minus(context.visible_display_row_range.start) as usize;
-        let row_layout = &context.line_layouts[row_index];
+        let row_index = label_row.minus(position_map.visible_row_range.start) as usize;
+        let Some(row_layout) = position_map.line_layouts.get(row_index) else {
+            return;
+        };
         let label_column = label_display_point.column().min(row_layout.len as u32) as usize;
         let label_x = row_layout.x_for_index(label_column)
-            + row_layout.alignment_offset(context.text_align, context.content_width)
-            - context.scroll_pixel_position.x.into()
+            + row_layout.alignment_offset(position_map.text_align, position_map.content_width)
+            - position_map.scroll_pixel_position.x.into()
             + label.x_offset;
-        let label_y = ((label_row.as_f64() - context.scroll_position.y)
-            * ScrollPixelOffset::from(context.line_height))
+        let label_y = ((label_row.as_f64() - position_map.scroll_position.y)
+            * ScrollPixelOffset::from(position_map.line_height))
         .into();
         let label_text_size = (context.editor_font_size * label.scale_factor.max(0.0)).max(px(1.0));
-        let origin = context.content_origin + point(label_x, label_y);
-
+        let mut origin = position_map.content_origin + point(label_x, label_y);
+        let mut label_line_height = position_map.line_height;
         let mut element = div()
             .block_mouse_except_scroll()
             .font(context.editor_font.clone())
             .text_size(label_text_size)
-            .text_color(label.text_color)
-            .line_height(context.line_height)
+            .text_color(label.text_color);
+        let content_mask = if let Some(background) = badge_background {
+            label_line_height = (position_map.line_height - px(2.0)).max(px(1.0));
+            origin.y += (position_map.line_height - label_line_height) / 2.0;
+            element = element
+                .bg(background)
+                .rounded(px(2.0))
+                .px(px(2.0))
+                .font_weight(FontWeight::BOLD);
+            Some(ContentMask {
+                bounds: position_map.text_viewport,
+            })
+        } else {
+            None
+        };
+        let mut element = element
+            .line_height(label_line_height)
             .child(label.text.clone())
             .into_any_element();
-        element.prepaint_as_root(origin, AvailableSpace::min_size(), window, cx);
-
+        let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
+        if let Some(mask) = &content_mask {
+            let viewport = mask.bounds;
+            if origin.y >= viewport.bottom() || origin.y + size.height <= viewport.top() {
+                return;
+            }
+            origin.x = origin.x.clamp(
+                viewport.left(),
+                (viewport.right() - size.width).max(viewport.left()),
+            );
+        }
         paint_commands.push(NavigationOverlayPaintCommand::Label(
-            NavigationLabelLayout { element, origin },
+            NavigationLabelLayout {
+                element,
+                origin,
+                content_mask,
+                badge_width: badge_background.map(|_| size.width),
+            },
         ));
     }
 
@@ -6124,7 +6200,9 @@ impl EditorElement {
         window.with_element_namespace("navigation_overlays", |window| {
             for command in &mut layout.navigation_overlay_paint_commands {
                 let NavigationOverlayPaintCommand::Label(label) = command;
-                label.element.paint(window, cx);
+                window.with_content_mask(label.content_mask, |window| {
+                    label.element.paint(window, cx);
+                });
             }
         });
     }
@@ -9657,19 +9735,6 @@ impl Element for EditorElement {
                         window,
                         cx,
                     );
-                    let navigation_overlay_paint_commands = self.layout_navigation_overlays(
-                        &snapshot,
-                        start_row..end_row,
-                        &line_layouts,
-                        &text_hitbox,
-                        content_origin,
-                        scroll_position,
-                        scroll_pixel_position,
-                        line_height,
-                        window,
-                        cx,
-                    );
-
                     let frozen_scroll_state = if self.editor.read(cx).search_results_hold.is_some()
                     {
                         let is_rewrapping =
@@ -10033,6 +10098,34 @@ impl Element for EditorElement {
                         &mut line_layouts,
                     );
 
+                    let text_viewport = text_hitbox.bounds.intersect(&visible_bounds);
+                    let visible_scrollbars =
+                        scrollbars_layout.as_ref().filter(|layout| layout.visible);
+                    let mut right = text_viewport.right();
+                    if let Some(minimap) = minimap.as_ref() {
+                        right = right.min(minimap.thumb_layout.hitbox.left());
+                    }
+                    if let Some(scrollbar) =
+                        visible_scrollbars.and_then(|layout| layout.vertical.as_ref())
+                    {
+                        right = right.min(scrollbar.hitbox.left());
+                    }
+                    let bottom = visible_scrollbars
+                        .and_then(|layout| layout.horizontal.as_ref())
+                        .map_or(text_viewport.bottom(), |scrollbar| {
+                            scrollbar
+                                .hitbox
+                                .top()
+                                .clamp(text_viewport.top(), text_viewport.bottom())
+                        });
+                    let text_viewport = Bounds::from_corners(
+                        point(
+                            text_viewport.left(),
+                            (text_hitbox.top() + sticky_header_height)
+                                .clamp(text_viewport.top(), bottom),
+                        ),
+                        point(right.max(text_viewport.left()), bottom),
+                    );
                     let position_map = Rc::new(PositionMap {
                         size: bounds.size,
                         visible_row_range,
@@ -10047,6 +10140,7 @@ impl Element for EditorElement {
                         text_align: self.style.text.text_align,
                         content_width: text_hitbox.size.width,
                         content_origin,
+                        text_viewport,
                         gutter_hitbox: gutter_hitbox.clone(),
                         text_hitbox: text_hitbox.clone(),
                         inline_blame_bounds: inline_blame_layout
@@ -10055,6 +10149,8 @@ impl Element for EditorElement {
                         display_hunks: display_hunks.clone(),
                         diff_hunk_control_bounds,
                     });
+                    let navigation_overlay_paint_commands =
+                        self.layout_navigation_overlays(&position_map, window, cx);
 
                     let visible_horizontal_scrollbar =
                         scrollbars_layout.as_ref().is_some_and(|scrollbars_layout| {
@@ -10807,6 +10903,7 @@ pub(crate) struct PositionMap {
     pub text_align: TextAlign,
     pub content_width: Pixels,
     pub content_origin: gpui::Point<Pixels>,
+    text_viewport: Bounds<Pixels>,
     pub text_hitbox: Hitbox,
     pub gutter_hitbox: Hitbox,
     pub inline_blame_bounds: Option<(Bounds<Pixels>, BufferId, BlameEntry)>,
@@ -10860,6 +10957,49 @@ impl PointForPosition {
 }
 
 impl PositionMap {
+    pub(crate) fn visible_text_ranges(&self) -> Vec<Range<DisplayPoint>> {
+        let viewport = self.text_viewport;
+        if viewport.size.width.is_zero() || viewport.size.height.is_zero() {
+            return Vec::new();
+        }
+        (self.visible_row_range.start.0..self.visible_row_range.end.0)
+            .map(DisplayRow)
+            .zip(&self.line_layouts)
+            .filter_map(|(row, line)| {
+                if self.snapshot.is_block_line(row) || line.len == 0 {
+                    return None;
+                }
+                let top = self.content_origin.y
+                    + Pixels::from(
+                        (row.as_f64() - self.scroll_position.y) * f64::from(self.line_height),
+                    );
+                if top >= viewport.bottom() || top + self.line_height <= viewport.top() {
+                    return None;
+                }
+
+                let origin = self.content_origin.x
+                    + line.alignment_offset(self.text_align, self.content_width)
+                    - Pixels::from(self.scroll_pixel_position.x);
+                let left = viewport.left() - origin;
+                let right = viewport.right() - origin;
+                if left >= line.width || right <= Pixels::ZERO {
+                    return None;
+                }
+                let start_column = line.index_for_x(left).unwrap_or(line.len);
+                let mut start = DisplayPoint::new(row, start_column as u32);
+                if line.x_for_index(start_column) < left {
+                    start = self.snapshot.clip_ignoring_line_ends(
+                        DisplayPoint::new(row, start.column() + 1),
+                        Bias::Right,
+                    );
+                }
+                let end =
+                    DisplayPoint::new(row, line.index_for_x(right).unwrap_or(line.len) as u32);
+                (start.row() == row && start < end).then_some(start..end)
+            })
+            .collect()
+    }
+
     pub(crate) fn inlay_hint_glyph_for_position(
         &self,
         position: gpui::Point<Pixels>,
@@ -11034,20 +11174,13 @@ enum NavigationOverlayPaintCommand {
 
 struct NavigationLabelLayout {
     element: AnyElement,
-    #[cfg_attr(not(test), allow(dead_code))]
     origin: gpui::Point<Pixels>,
+    content_mask: Option<ContentMask<Pixels>>,
+    badge_width: Option<Pixels>,
 }
 
 struct NavigationOverlayLayoutContext<'a> {
-    display_snapshot: &'a DisplaySnapshot,
-    visible_display_row_range: &'a Range<DisplayRow>,
-    line_layouts: &'a [LineWithInvisibles],
-    text_align: TextAlign,
-    content_width: Pixels,
-    content_origin: gpui::Point<Pixels>,
-    scroll_position: gpui::Point<ScrollOffset>,
-    scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
-    line_height: Pixels,
+    position_map: &'a PositionMap,
     editor_font: Font,
     editor_font_size: Pixels,
 }

@@ -1,6 +1,6 @@
-use gpui::{AppContext as _, UpdateGlobal, px, size};
+use gpui::{AppContext as _, KeyBinding, UpdateGlobal, px, size};
 use indoc::indoc;
-use settings::SettingsStore;
+use settings::{KeybindSource, SettingsStore};
 use std::{
     ops::{Deref, DerefMut},
     panic, thread,
@@ -10,7 +10,10 @@ use language::language_settings::SoftWrap;
 use util::test::marked_text_offsets;
 
 use super::{VimTestContext, neovim_connection::NeovimConnection};
-use crate::state::{Mode, VimGlobals};
+use crate::{
+    PushFindForward,
+    state::{Mode, VimGlobals},
+};
 
 pub struct NeovimBackedTestContext {
     pub(crate) cx: VimTestContext,
@@ -136,6 +139,23 @@ impl SharedClipboard {
 }
 
 impl NeovimBackedTestContext {
+    fn bind_native_find(mut context: VimTestContext) -> VimTestContext {
+        // The shared keystrokes replay Neovim's native `f` motion.
+        context.update(|_, cx| {
+            let mut binding = KeyBinding::new(
+                "f",
+                PushFindForward {
+                    before: false,
+                    multiline: false,
+                },
+                Some("VimControl && vim_mode == normal && !menu"),
+            );
+            binding.set_meta(KeybindSource::Vim.meta());
+            cx.bind_keys([binding]);
+        });
+        context
+    }
+
     pub async fn new(cx: &mut gpui::TestAppContext) -> NeovimBackedTestContext {
         #[cfg(feature = "neovim")]
         cx.executor().allow_parking();
@@ -152,7 +172,7 @@ impl NeovimBackedTestContext {
             .unwrap()
             .to_string();
         Self {
-            cx: VimTestContext::new(cx, true).await,
+            cx: Self::bind_native_find(VimTestContext::new(cx, true).await),
             neovim: NeovimConnection::new(test_name).await,
 
             last_set_state: None,
@@ -176,7 +196,7 @@ impl NeovimBackedTestContext {
             .unwrap()
             .to_string();
         Self {
-            cx: VimTestContext::new_html(cx).await,
+            cx: Self::bind_native_find(VimTestContext::new_html(cx).await),
             neovim: NeovimConnection::new(test_name).await,
 
             last_set_state: None,
@@ -196,7 +216,7 @@ impl NeovimBackedTestContext {
             .unwrap()
             .to_string();
         Self {
-            cx: VimTestContext::new_markdown_with_rust(cx).await,
+            cx: Self::bind_native_find(VimTestContext::new_markdown_with_rust(cx).await),
             neovim: NeovimConnection::new(test_name).await,
 
             last_set_state: None,
@@ -220,7 +240,7 @@ impl NeovimBackedTestContext {
             .unwrap()
             .to_string();
         Self {
-            cx: VimTestContext::new_typescript(cx).await,
+            cx: Self::bind_native_find(VimTestContext::new_typescript(cx).await),
             neovim: NeovimConnection::new(test_name).await,
 
             last_set_state: None,
@@ -240,7 +260,7 @@ impl NeovimBackedTestContext {
             .unwrap()
             .to_string();
         Self {
-            cx: VimTestContext::new_tsx(cx).await,
+            cx: Self::bind_native_find(VimTestContext::new_tsx(cx).await),
             neovim: NeovimConnection::new(test_name).await,
 
             last_set_state: None,
