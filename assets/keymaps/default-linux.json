@@ -1263,6 +1263,13 @@
     },
   },
   {
+    "context": "DotnetNewEntry > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
     "context": "ReferencesPanel",
     "bindings": {
       "escape": "menu::Cancel",

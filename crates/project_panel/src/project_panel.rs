@@ -1,3 +1,7 @@
+mod dotnet_build;
+mod dotnet_creation;
+mod dotnet_project;
+mod dotnet_solution;
 mod new_file_template;
 pub mod project_panel_settings;
 mod undo;
@@ -576,6 +580,8 @@ impl FoldedAncestors {
 }
 
 pub fn init(cx: &mut App) {
+    dotnet_build::init(cx);
+    dotnet_solution::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<ProjectPanel>(window, cx);
@@ -1245,6 +1251,16 @@ impl ProjectPanel {
             let panel = cx.weak_entity();
             let focus_handle = self.focus_handle.clone();
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
+            let dotnet_path = (!is_dir
+                && worktree.is_local()
+                && project.is_local()
+                && file_name.extension().is_some_and(|extension| {
+                    ["sln", "slnx", "csproj"]
+                        .into_iter()
+                        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+                }))
+            .then(|| worktree.absolutize(&entry.path));
+            let workspace = self.workspace.clone();
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
@@ -1274,7 +1290,23 @@ impl ProjectPanel {
 
             let has_pasteable_content = self.has_pasteable_content(cx);
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
-                menu.context(self.focus_handle.clone()).map(|menu| {
+                let menu =
+                    menu.context(self.focus_handle.clone())
+                        .when_some(dotnet_path, |menu, path| {
+                            menu.entry("Open as .NET Solution", None, move |window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        crate::dotnet_solution::open_path(
+                                            workspace,
+                                            path.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            })
+                        });
+                menu.map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
                             menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
@@ -2343,6 +2375,7 @@ impl ProjectPanel {
         let edited_entry_id;
         let new_project_path: ProjectPath;
         let changes: Vec<Change>;
+        let mut dotnet_creation = None;
 
         if is_new_entry {
             let new_path = entry.path.join(&filename);
@@ -2356,6 +2389,14 @@ impl ProjectPanel {
 
             edited_entry_id = NEW_ENTRY_ID;
             new_project_path = (worktree_id, new_path).into();
+            if worktree.read(cx).is_local() && self.project.read(cx).is_local() {
+                let worktree = worktree.read(cx);
+                dotnet_creation = Some((
+                    self.project.clone(),
+                    worktree.abs_path(),
+                    worktree.absolutize(&new_project_path.path),
+                ));
+            }
             edit_task = if let Some(template) = file_template
                 && worktree.read(cx).is_local()
             {
@@ -2536,6 +2577,16 @@ impl ProjectPanel {
                         let _ = open_task.await?;
                     }
                 }
+            }
+            if let Some((project, worktree_root, path)) = dotnet_creation {
+                crate::dotnet_creation::include_created_entry(
+                    &project,
+                    &worktree_root,
+                    path,
+                    is_dir,
+                    cx,
+                )
+                .await?;
             }
             Ok(())
         }))
