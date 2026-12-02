@@ -24279,6 +24279,180 @@ async fn test_completion_without_text_edit(cx: &mut TestAppContext) {
     }
 }
 
+async fn confirm_test_lsp_completion(
+    cx: &mut EditorLspTestContext,
+    prefix: &str,
+    item: lsp::CompletionItem,
+) {
+    let prefix_length = prefix.encode_utf16().count() as u32;
+    let mut requests =
+        cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, params, _| {
+            let end = params.text_document_position.position;
+            let start = lsp::Position::new(end.line, end.character - prefix_length);
+            let mut item = item.clone();
+            item.text_edit = Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                range: lsp::Range::new(start, end),
+                new_text: item
+                    .insert_text
+                    .take()
+                    .unwrap_or_else(|| item.label.clone()),
+            }));
+            async move { Ok(Some(lsp::CompletionResponse::Array(vec![item]))) }
+        });
+    cx.dispatch_action(ShowCompletions);
+    requests.next().await.expect("completion request");
+    cx.condition(|editor, _| editor.has_visible_completions_menu())
+        .await;
+    cx.simulate_keystrokes("enter");
+}
+
+fn init_method_completion_test(cx: &mut TestAppContext) {
+    init_test(cx, |settings| {
+        settings.defaults.completions = Some(CompletionSettingsContent {
+            words: Some(WordsCompletionMode::Disabled),
+            ..Default::default()
+        });
+    });
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "enter",
+            ConfirmCompletion::default(),
+            Some("Editor && showing_completions"),
+        )]);
+    });
+}
+
+#[gpui::test]
+async fn test_csharp_method_completion_parentheses(cx: &mut TestAppContext) {
+    init_method_completion_test(cx);
+    let language = Language::new(
+        LanguageConfig {
+            name: "CSharp".into(),
+            matcher: LanguageMatcher {
+                path_suffixes: vec!["cs".into()],
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        None,
+    );
+    let mut cx = EditorLspTestContext::new(
+        language,
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions::default()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let log = lsp::CompletionItem {
+        label: "Log".into(),
+        kind: Some(lsp::CompletionItemKind::METHOD),
+        ..Default::default()
+    };
+
+    cx.set_state("Debug.Loˇ");
+    confirm_test_lsp_completion(&mut cx, "Lo", log.clone()).await;
+    cx.assert_editor_state("Debug.Log(ˇ)");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("Debug.Loˇ");
+
+    cx.set_state("Debug.Loˇ()");
+    confirm_test_lsp_completion(&mut cx, "Lo", log.clone()).await;
+    cx.assert_editor_state("Debug.Log(ˇ)");
+
+    cx.set_state("void Example() {\n    Debug.Loˇ (message);\n}");
+    confirm_test_lsp_completion(&mut cx, "Lo", log.clone()).await;
+    cx.assert_editor_state("void Example() {\n    Debug.Log (ˇmessage);\n}");
+
+    cx.set_state("void Example() {\n    Debug.Loˇ\n    Next();\n}");
+    confirm_test_lsp_completion(&mut cx, "Lo", log.clone()).await;
+    cx.assert_editor_state("void Example() {\n    Debug.Log(ˇ)\n    Next();\n}");
+
+    cx.set_state("Debug.Loˇ");
+    confirm_test_lsp_completion(
+        &mut cx,
+        "Lo",
+        lsp::CompletionItem {
+            insert_text: Some("Log(${1:message})$0".into()),
+            insert_text_format: Some(lsp::InsertTextFormat::SNIPPET),
+            ..log
+        },
+    )
+    .await;
+    cx.assert_editor_state("Debug.Log(«messageˇ»)");
+
+    for (before, after) in [
+        (
+            "button.onClick.AddListener(HandleClˇ);",
+            "button.onClick.AddListener(HandleClickˇ);",
+        ),
+        ("nameof(HandleClˇ)", "nameof(HandleClickˇ)"),
+        ("clicked += HandleClˇ;", "clicked += HandleClickˇ;"),
+        (
+            "Action handler = HandleClˇ;",
+            "Action handler = HandleClickˇ;",
+        ),
+        (
+            "Action[] handlers = { HandleClˇ };",
+            "Action[] handlers = { HandleClickˇ };",
+        ),
+    ] {
+        cx.set_state(before);
+        confirm_test_lsp_completion(
+            &mut cx,
+            "HandleCl",
+            lsp::CompletionItem {
+                label: "HandleClick".into(),
+                kind: Some(lsp::CompletionItemKind::METHOD),
+                ..Default::default()
+            },
+        )
+        .await;
+        cx.assert_editor_state(after);
+    }
+
+    cx.set_state("button.interactˇ");
+    confirm_test_lsp_completion(
+        &mut cx,
+        "interact",
+        lsp::CompletionItem {
+            label: "interactable".into(),
+            kind: Some(lsp::CompletionItemKind::PROPERTY),
+            ..Default::default()
+        },
+    )
+    .await;
+    cx.assert_editor_state("button.interactableˇ");
+}
+
+#[gpui::test]
+async fn test_non_csharp_method_completion_parentheses_unchanged(cx: &mut TestAppContext) {
+    init_method_completion_test(cx);
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions::default()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    cx.set_state("debug.loˇ");
+    confirm_test_lsp_completion(
+        &mut cx,
+        "lo",
+        lsp::CompletionItem {
+            label: "log".into(),
+            kind: Some(lsp::CompletionItemKind::METHOD),
+            ..Default::default()
+        },
+    )
+    .await;
+    cx.assert_editor_state("debug.logˇ");
+}
+
 #[gpui::test]
 async fn test_completion_without_text_edit_after_typing(cx: &mut TestAppContext) {
     init_test(cx, |settings| {

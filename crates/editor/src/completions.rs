@@ -1,5 +1,10 @@
 use super::*;
 
+enum CSharpMethodCompletion {
+    InsertParentheses,
+    EnterParentheses(Vec<Anchor>),
+}
+
 impl Editor {
     pub fn set_completion_provider(&mut self, provider: Option<Rc<dyn CompletionProvider>>) {
         self.completion_provider = provider;
@@ -810,8 +815,8 @@ impl Editor {
             multibuffer_snapshot.anchor_to_buffer_anchor(completions_menu.initial_position)?;
 
         let CompletionEdit {
-            new_text,
-            snippet,
+            mut new_text,
+            mut snippet,
             replace_range,
         } = process_completion_for_edit(&completion, intent, &buffer_handle, &initial_position, cx);
 
@@ -895,6 +900,33 @@ impl Editor {
             }
         }
 
+        let mut existing_parentheses = None;
+        if intent != CompletionIntent::Compose
+            && snippet.is_none()
+            && !completion.is_snippet()
+            && matches!(
+                completion.kind(),
+                Some(CompletionItemKind::FUNCTION | CompletionItemKind::METHOD)
+            )
+            && buffer
+                .language()
+                .is_some_and(|language| language.name().as_ref() == "CSharp")
+            && is_csharp_identifier(&new_text)
+        {
+            match csharp_method_completion(&multibuffer_snapshot, &ranges) {
+                Some(CSharpMethodCompletion::InsertParentheses) => {
+                    if let Some(parsed) = Snippet::parse(&format!("{new_text}($0)")).log_err() {
+                        new_text.clone_from(&parsed.text);
+                        snippet = Some(parsed);
+                    }
+                }
+                Some(CSharpMethodCompletion::EnterParentheses(cursors)) => {
+                    existing_parentheses = Some(cursors);
+                }
+                None => {}
+            }
+        }
+
         let common_prefix_len = old_text
             .chars()
             .zip(new_text.chars())
@@ -926,6 +958,11 @@ impl Editor {
                     let edits = ranges.into_iter().map(|range| (range, new_text.as_str()));
                     multi_buffer.edit(edits, auto_indent, cx);
                 });
+                if let Some(cursors) = existing_parentheses {
+                    editor.change_selections(Default::default(), window, cx, |selections| {
+                        selections.select_ranges(cursors.into_iter().map(|cursor| cursor..cursor));
+                    });
+                }
             }
             linked_edits.apply(cx);
             editor.refresh_edit_prediction(
@@ -1044,6 +1081,172 @@ impl Editor {
             Ok(())
         }))
     }
+}
+
+fn csharp_method_completion(
+    snapshot: &MultiBufferSnapshot,
+    ranges: &[Range<Anchor>],
+) -> Option<CSharpMethodCompletion> {
+    use language::ToOffset as _;
+
+    let mut insert_parentheses = false;
+    let mut existing_parentheses = Vec::new();
+    for range in ranges {
+        let (buffer, buffer_range) = snapshot.anchor_range_to_buffer_anchor_range(range.clone())?;
+        let start = buffer_range.start.to_offset(buffer);
+        let end = buffer_range.end.to_offset(buffer);
+        let syntax_layer = buffer.syntax_layer_at(start);
+        let language = syntax_layer
+            .as_ref()
+            .map(|layer| layer.language)
+            .or_else(|| buffer.language())?;
+        if language.name().as_ref() != "CSharp" {
+            return None;
+        }
+
+        let mut callee_start = start;
+        let mut inside_expression = false;
+        if let Some(layer) = syntax_layer {
+            let mut node = layer.node().descendant_for_byte_range(start, start);
+            while let Some(current) = node {
+                match current.kind() {
+                    "comment"
+                    | "string_literal"
+                    | "verbatim_string_literal"
+                    | "raw_string_literal"
+                    | "character_literal" => return None,
+                    "initializer_expression" | "interpolation" => inside_expression = true,
+                    "member_access_expression" => {
+                        if current
+                            .child_by_field_name("name")
+                            .is_some_and(|name| name.start_byte() == start)
+                        {
+                            callee_start = current.start_byte();
+                        }
+                    }
+                    "block" => break,
+                    _ => {}
+                }
+                node = current.parent();
+            }
+        }
+
+        let mut following_offset = end;
+        let mut at_line_end = false;
+        let following = buffer.chars_at(end).find(|character| {
+            if !character.is_whitespace() {
+                return true;
+            }
+            following_offset += character.len_utf8();
+            at_line_end |= *character == '\n';
+            false
+        });
+        if following == Some('(') {
+            let cursor_offset = range.end.to_offset(snapshot) + (following_offset - end + 1);
+            let (cursor_buffer, cursor_buffer_offset) =
+                snapshot.point_to_buffer_offset(cursor_offset)?;
+            if cursor_buffer.remote_id() != buffer.remote_id()
+                || cursor_buffer_offset.0 != following_offset + 1
+            {
+                return None;
+            }
+            existing_parentheses.push(snapshot.anchor_before(cursor_offset));
+        } else {
+            // Method kinds alone cannot distinguish calls from method groups in
+            // arguments and assignments. Only expand a standalone method name.
+            if inside_expression
+                || following == Some('<')
+                || !(at_line_end || matches!(following, None | Some(';' | '}')))
+                || !csharp_starts_method_statement(buffer, callee_start)
+            {
+                return None;
+            }
+            insert_parentheses = true;
+        }
+    }
+
+    // The completion transaction uses one insertion and snippet for all cursors.
+    match (insert_parentheses, existing_parentheses.is_empty()) {
+        (true, true) => Some(CSharpMethodCompletion::InsertParentheses),
+        (false, false) => Some(CSharpMethodCompletion::EnterParentheses(
+            existing_parentheses,
+        )),
+        _ => None,
+    }
+}
+
+fn csharp_starts_method_statement(buffer: &BufferSnapshot, start: usize) -> bool {
+    let mut preceding = buffer
+        .reversed_chars_at(start)
+        .scan(start, |offset, character| {
+            *offset -= character.len_utf8();
+            Some((*offset, character))
+        })
+        .peekable();
+    let mut previous = preceding.find(|(_, character)| !character.is_whitespace());
+    while previous.is_some_and(|(_, character)| character == '.') {
+        preceding.next_if(|(_, character)| *character == '?');
+        if !preceding
+            .find(|(_, character)| !character.is_whitespace())
+            .is_some_and(|(_, character)| is_csharp_identifier_character(character))
+        {
+            return false;
+        }
+        while preceding
+            .next_if(|(_, character)| is_csharp_identifier_character(*character))
+            .is_some()
+        {}
+        preceding.next_if(|(_, character)| *character == '@');
+        previous = preceding.find(|(_, character)| !character.is_whitespace());
+    }
+    if previous.is_some_and(|(_, character)| character == 't')
+        && "await".chars().rev().skip(1).all(|expected| {
+            preceding
+                .next_if(|(_, character)| *character == expected)
+                .is_some()
+        })
+    {
+        previous = preceding.find(|(_, character)| !character.is_whitespace());
+    }
+    match previous {
+        None | Some((_, '}' | ';')) => true,
+        Some((offset, '{')) => {
+            if let Some(layer) = buffer.syntax_layer_at(offset) {
+                layer
+                    .node()
+                    .descendant_for_byte_range(offset, offset + 1)
+                    .is_some_and(|node| {
+                        node.kind() == "block"
+                            || node.parent().is_some_and(|parent| parent.kind() == "block")
+                    })
+            } else {
+                // Without a parse tree, a brace alone could be an initializer.
+                let reversed_header: String = preceding
+                    .take_while(|(_, character)| !matches!(character, ';' | '{' | '}'))
+                    .map(|(_, character)| character)
+                    .collect();
+                let header: String = reversed_header.chars().rev().collect();
+                header.trim_end().ends_with(')')
+                    && !header.contains('=')
+                    && !header
+                        .split(|character| !is_csharp_identifier_character(character))
+                        .any(|word| word == "new")
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_csharp_identifier(text: &str) -> bool {
+    let mut characters = text.strip_prefix('@').unwrap_or(text).chars();
+    characters
+        .next()
+        .is_some_and(|character| character == '_' || character.is_alphabetic())
+        && characters.all(is_csharp_identifier_character)
+}
+
+fn is_csharp_identifier_character(character: char) -> bool {
+    character == '_' || character.is_alphanumeric()
 }
 
 #[cfg(any(test, feature = "test-support"))]
