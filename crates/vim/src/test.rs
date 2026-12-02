@@ -2326,6 +2326,43 @@ async fn test_flash_jump_searches_both_sides_of_the_cursor(cx: &mut gpui::TestAp
 }
 
 #[gpui::test]
+async fn test_flash_jump_enter_selects_the_highlighted_match_away_from_the_cursor(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.set_state("ˇabc abc abc", Mode::Normal);
+
+    cx.simulate_keystrokes("f a");
+    cx.update_editor(|editor, _, cx| {
+        let display = editor.display_snapshot(cx);
+        let buffer = display.buffer_snapshot();
+        let current = display
+            .text_highlight_ranges(editor::HighlightKey::VimFlashCurrent)
+            .expect("Flash should highlight the Enter target");
+        assert_eq!(
+            current.1,
+            [
+                buffer.anchor_after(MultiBufferOffset(4))
+                    ..buffer.anchor_before(MultiBufferOffset(5))
+            ]
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    cx.assert_state("abc ˇabc abc", Mode::Normal);
+}
+
+#[gpui::test]
+async fn test_flash_jump_enter_exits_without_another_match(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    for keystrokes in ["f z enter l", "f a enter l"] {
+        cx.set_state("ˇabc", Mode::Normal);
+
+        cx.simulate_keystrokes(keystrokes);
+        cx.assert_state("aˇbc", Mode::Normal);
+    }
+}
+
+#[gpui::test]
 async fn test_flash_jump_uses_multi_letter_labels(cx: &mut gpui::TestAppContext) {
     let mut cx = VimTestContext::new(cx, true).await;
     cx.simulate_resize(gpui::size(px(800.), px(500.)));
@@ -2345,6 +2382,10 @@ async fn test_flash_jump_uses_multi_letter_labels(cx: &mut gpui::TestAppContext)
     let target = "origin\n".len() + 6 * row.len() + 4 * "x ".len();
     let mut expected = text;
     expected.insert(target, 'ˇ');
+    cx.assert_state(&expected, Mode::Normal);
+
+    cx.set_state(&initial, Mode::Normal);
+    cx.simulate_keystrokes("f x s enter");
     cx.assert_state(&expected, Mode::Normal);
 }
 

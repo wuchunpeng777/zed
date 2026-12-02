@@ -20,7 +20,7 @@ actions!(
         FlashJump,
         /// Remove the last character of the Flash query.
         FlashBackspace,
-        /// Jump to the first Flash match.
+        /// Jump to the highlighted Flash match.
         FlashConfirm,
         /// Select a label when every first letter also continues the query.
         FlashSelectLabel,
@@ -28,9 +28,12 @@ actions!(
 );
 
 enum FlashNavigationOverlay {}
+enum FlashCurrentNavigationOverlay {}
 
 const FLASH_OVERLAY_KEY: NavigationOverlayKey =
     NavigationOverlayKey::unique::<FlashNavigationOverlay>();
+const FLASH_CURRENT_OVERLAY_KEY: NavigationOverlayKey =
+    NavigationOverlayKey::unique::<FlashCurrentNavigationOverlay>();
 const LABELS: &[u8] = b"asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM";
 
 #[derive(Default)]
@@ -38,6 +41,7 @@ pub(super) struct FlashJumpState {
     query: String,
     visible: Vec<Range<MultiBufferOffset>>,
     matches: Vec<(String, Range<MultiBufferOffset>)>,
+    origin: MultiBufferOffset,
     label_prefix: String,
     label_selection: bool,
     needs_label_trigger: bool,
@@ -48,6 +52,18 @@ impl FlashJumpState {
         self.matches
             .iter()
             .filter(|(label, _)| label.starts_with(&self.label_prefix))
+    }
+
+    fn default_match(&self) -> Option<&(String, Range<MultiBufferOffset>)> {
+        let mut matches = self.active_matches();
+        let first = matches.next()?;
+        if first.1.start == self.origin {
+            matches
+                .find(|(_, range)| range.start != self.origin)
+                .or(Some(first))
+        } else {
+            Some(first)
+        }
     }
 }
 
@@ -77,13 +93,12 @@ pub(super) fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
         }
     });
     Vim::action(editor, cx, |vim, _: &FlashConfirm, window, cx| {
-        if let Some(target) = vim.flash_jump.as_ref().and_then(|state| {
-            state
-                .active_matches()
-                .next()
-                .map(|(_, range)| range.clone())
-        }) {
-            vim.finish_flash_jump(target, window, cx);
+        if let Some(state) = &vim.flash_jump {
+            if let Some((_, target)) = state.default_match() {
+                vim.finish_flash_jump(target.clone(), window, cx);
+            } else {
+                vim.clear_operator(window, cx);
+            }
         }
     });
     Vim::action(editor, cx, |vim, _: &FlashSelectLabel, _, cx| {
@@ -104,6 +119,7 @@ pub(super) fn is_input_action(action: &dyn Action) -> bool {
 
 pub(super) fn clear_overlays(editor: &mut Editor, cx: &mut Context<Editor>) {
     editor.clear_navigation_overlays(FLASH_OVERLAY_KEY, cx);
+    editor.clear_navigation_overlays(FLASH_CURRENT_OVERLAY_KEY, cx);
     editor.clear_highlights(HighlightKey::VimFlashBackdrop, cx);
     editor.clear_highlights(HighlightKey::VimFlashCurrent, cx);
     editor.clear_highlights(HighlightKey::VimFlashMatch, cx);
@@ -160,6 +176,10 @@ impl Vim {
             };
             let display = editor.display_snapshot(cx);
             let buffer = display.buffer_snapshot();
+            state.origin = editor
+                .selections
+                .newest::<MultiBufferOffset>(&display)
+                .head();
             state.visible = visible_buffer_ranges(editor, &display, cx);
             state.label_prefix.clear();
             state.label_selection = false;
@@ -214,43 +234,62 @@ impl Vim {
                 buffer.anchor_after(range.start)..buffer.anchor_before(range.end)
             };
             let colors = cx.theme().colors();
-            let (badge_background, badge_foreground) = if colors.editor_background.l < 0.5 {
-                (hsla(0.92, 0.76, 0.68, 1.0), Hsla::black())
-            } else {
-                (hsla(0.92, 0.73, 0.37, 1.0), Hsla::white())
-            };
+            let (badge_background, badge_foreground, current_background) =
+                if colors.editor_background.l < 0.5 {
+                    (
+                        hsla(0.92, 0.76, 0.68, 1.0),
+                        Hsla::black(),
+                        hsla(0.13, 0.96, 0.66, 1.0),
+                    )
+                } else {
+                    (
+                        hsla(0.92, 0.73, 0.37, 1.0),
+                        Hsla::white(),
+                        hsla(0.105, 0.95, 0.54, 1.0),
+                    )
+                };
             let match_background = colors
                 .editor_background
                 .blend(colors.text_accent.alpha(0.28));
-            let current_background = colors.editor_background.blend(hsla(0.09, 0.87, 0.56, 0.44));
-            let active: Vec<_> = state.active_matches().collect();
-            let backdrop = backdrop_ranges(&state.visible, active.iter().map(|(_, range)| range));
+            let current_range = state.default_match().map(|(_, range)| range);
+            let backdrop = backdrop_ranges(
+                &state.visible,
+                state.active_matches().map(|(_, range)| range),
+            );
             let show_labels = !state.needs_label_trigger || state.label_selection;
-            let overlays = active
-                .iter()
-                .filter_map(|(label, range)| {
-                    show_labels.then(|| NavigationTargetOverlay {
-                        target_range: to_anchors(range),
-                        label: NavigationOverlayLabel {
-                            text: label[state.label_prefix.len()..].to_owned().into(),
-                            text_color: badge_foreground,
-                            x_offset: gpui::px(0.0),
-                            scale_factor: 1.0,
-                        },
-                        covered_text_range: None,
-                    })
-                })
-                .collect();
-            let current: Vec<_> = active
-                .first()
-                .map(|(_, range)| to_anchors(range))
-                .into_iter()
-                .collect();
-            let match_ranges = active
-                .iter()
-                .skip(1)
-                .map(|(_, range)| to_anchors(range))
-                .collect();
+            let mut overlays = Vec::new();
+            let mut current_overlay = Vec::new();
+            let mut match_ranges = Vec::new();
+            for (label, range) in state.active_matches() {
+                let current = Some(range) == current_range;
+                if !current {
+                    match_ranges.push(to_anchors(range));
+                }
+                if !show_labels && !current {
+                    continue;
+                }
+                let suffix = &label[state.label_prefix.len()..];
+                let (text, text_color, overlays) = if current {
+                    let text = if show_labels {
+                        format!("{suffix} ↵").into()
+                    } else {
+                        "↵".into()
+                    };
+                    (text, Hsla::black(), &mut current_overlay)
+                } else {
+                    (suffix.to_owned().into(), badge_foreground, &mut overlays)
+                };
+                overlays.push(NavigationTargetOverlay {
+                    target_range: to_anchors(range),
+                    label: NavigationOverlayLabel {
+                        text,
+                        text_color,
+                        x_offset: gpui::px(0.0),
+                        scale_factor: 1.0,
+                    },
+                    covered_text_range: None,
+                });
+            }
             let backdrop = backdrop.iter().map(to_anchors).collect();
             editor.highlight_text(
                 HighlightKey::VimFlashBackdrop,
@@ -272,11 +311,18 @@ impl Vim {
             );
             editor.highlight_text(
                 HighlightKey::VimFlashCurrent,
-                current,
+                current_range.map(to_anchors).into_iter().collect(),
                 HighlightStyle {
+                    color: Some(Hsla::black()),
                     background_color: Some(current_background),
                     ..Default::default()
                 },
+                cx,
+            );
+            editor.set_navigation_overlays_with_background(
+                FLASH_CURRENT_OVERLAY_KEY,
+                current_overlay,
+                current_background,
                 cx,
             );
             editor.set_navigation_overlays_with_background(
