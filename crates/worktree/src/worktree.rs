@@ -114,6 +114,12 @@ pub enum CreatedEntry {
     Excluded { abs_path: PathBuf },
 }
 
+enum EntryCreation {
+    Directory,
+    File(Vec<u8>),
+    ExclusiveFile(Vec<u8>),
+}
+
 #[derive(Debug)]
 pub struct LoadedFile {
     pub file: Arc<File>,
@@ -1814,19 +1820,47 @@ impl LocalWorktree {
         content: Option<Vec<u8>>,
         cx: &Context<Worktree>,
     ) -> Task<Result<CreatedEntry>> {
+        let creation = if is_dir {
+            EntryCreation::Directory
+        } else {
+            EntryCreation::File(content.unwrap_or_default())
+        };
+        self.create_entry_inner(path, creation, cx)
+    }
+
+    pub fn create_file(
+        &self,
+        path: Arc<RelPath>,
+        content: Vec<u8>,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<CreatedEntry>> {
+        self.create_entry_inner(path, EntryCreation::ExclusiveFile(content), cx)
+    }
+
+    fn create_entry_inner(
+        &self,
+        path: Arc<RelPath>,
+        creation: EntryCreation,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<CreatedEntry>> {
         let abs_path = self.absolutize(&path);
         let path_excluded = self.settings.is_path_excluded(&path);
         let fs = self.fs.clone();
         let task_abs_path = abs_path.clone();
         let write = cx.background_spawn(async move {
-            if is_dir {
-                fs.create_dir(&task_abs_path)
+            match creation {
+                EntryCreation::Directory => fs
+                    .create_dir(&task_abs_path)
                     .await
-                    .with_context(|| format!("creating directory {task_abs_path:?}"))
-            } else {
-                fs.write(&task_abs_path, content.as_deref().unwrap_or(&[]))
+                    .with_context(|| format!("creating directory {task_abs_path:?}")),
+                EntryCreation::File(content) => fs
+                    .write(&task_abs_path, &content)
                     .await
-                    .with_context(|| format!("creating file {task_abs_path:?}"))
+                    .with_context(|| format!("creating file {task_abs_path:?}")),
+                EntryCreation::ExclusiveFile(content) => fs
+                    .create_new_file(&task_abs_path, content)
+                    .await
+                    .with_context(|| format!("creating file {task_abs_path:?}")),
             }
         });
 

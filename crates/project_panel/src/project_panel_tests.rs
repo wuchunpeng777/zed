@@ -2852,6 +2852,87 @@ async fn test_auto_open_new_file_when_enabled(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_create_csharp_file_with_sibling_namespace(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    set_auto_open_settings(
+        cx,
+        ProjectPanelAutoOpenSettings {
+            on_create: Some(true),
+            ..Default::default()
+        },
+    );
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "Existing.cs": "namespace Game;\n\npublic class Existing {}\n",
+            "Inventory": {
+                "Item.cs": "namespace Game.Inventory;\n\npublic class Item {}\n"
+            }
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+    toggle_expand_dir(&panel, "root/Inventory", cx);
+    select_path(&panel, "root", cx);
+
+    let template = Some(FileTemplate::CSharp(CSharpTemplate::Class));
+    let name = "Inventory/InventoryService";
+    panel.update_in(cx, |panel, window, cx| {
+        panel.add_entry(false, template, window, cx);
+    });
+    cx.run_until_parked();
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.filename_editor.update(cx, |editor, cx| {
+                editor.set_text(name, window, cx);
+            });
+            panel.confirm_edit(true, window, cx).unwrap()
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    ensure_single_file_is_opened(&workspace, "Inventory/InventoryService.cs", cx);
+    let file_path = Path::new(path!("/root/Inventory/InventoryService.cs"));
+    let contents = fs.load(file_path).await.unwrap();
+    assert!(contents.contains("namespace Game.Inventory;"));
+    assert!(contents.contains("class InventoryService"));
+
+    select_path(&panel, "root", cx);
+    panel.update_in(cx, |panel, window, cx| {
+        panel.add_entry(false, template, window, cx);
+    });
+    cx.run_until_parked();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.filename_editor.update(cx, |editor, cx| {
+            editor.set_text(name, window, cx);
+        });
+    });
+    panel.update_in(cx, |panel, window, cx| {
+        assert!(matches!(
+            panel
+                .state
+                .edit_state
+                .as_ref()
+                .map(|state| &state.validation_state),
+            Some(ValidationState::Error(message)) if message.contains("already exists")
+        ));
+        assert!(panel.confirm_edit(true, window, cx).is_none());
+    });
+    assert_eq!(fs.load(file_path).await.unwrap(), contents);
+}
+
+#[gpui::test]
 async fn test_auto_open_new_file_when_disabled(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
     set_auto_open_settings(

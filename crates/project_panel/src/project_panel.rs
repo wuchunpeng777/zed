@@ -1,3 +1,4 @@
+mod new_file_template;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -86,6 +87,7 @@ use zed_actions::{
 };
 
 use crate::{
+    new_file_template::CSharpTemplate,
     project_panel_settings::ProjectPanelScrollbarProxy,
     undo::{Change, UndoManager, already_exists_error, project_path_display},
 };
@@ -241,12 +243,75 @@ enum ValidationState {
     Error(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FileTemplate {
+    Markdown,
+    Json,
+    CSharp(CSharpTemplate),
+}
+
+impl FileTemplate {
+    fn path(self, name: &str, path_style: PathStyle) -> Result<Arc<RelPath>> {
+        let separators: &[_] = if path_style.is_windows() {
+            &['/', '\\']
+        } else {
+            &['/']
+        };
+        let file_name = name.rsplit(separators).next().unwrap_or_default();
+        anyhow::ensure!(
+            !file_name.is_empty() && file_name != "." && file_name != ".." && !name.contains('\0'),
+            "Enter a file name."
+        );
+        anyhow::ensure!(
+            name == name.trim(),
+            "File name cannot start or end with whitespace."
+        );
+        let path = RelPath::new(Path::new(name), path_style)?;
+        if path_style.is_windows() {
+            anyhow::ensure!(
+                path.components().all(|component| {
+                    !component.ends_with(['.', ' '])
+                        && !component.contains(['<', '>', ':', '"', '|', '?', '*'])
+                        && !component.chars().any(char::is_control)
+                }),
+                "The file path contains a name that Windows does not allow."
+            );
+        }
+        let extension = match self {
+            Self::Markdown => "md",
+            Self::Json => "json",
+            Self::CSharp(_) => "cs",
+        };
+        let has_extension = path
+            .extension()
+            .is_some_and(|existing| existing.eq_ignore_ascii_case(extension));
+        if let Self::CSharp(_) = self {
+            let type_name = if has_extension {
+                path.file_stem().unwrap_or_default()
+            } else {
+                file_name
+            };
+            anyhow::ensure!(
+                CSharpTemplate::is_valid_file_stem(type_name),
+                "Enter a valid C# type name."
+            );
+        }
+        if has_extension {
+            Ok(path.into_arc())
+        } else {
+            let with_extension = format!("{}.{extension}", path.as_unix_str());
+            Ok(RelPath::from_unix_str(&with_extension)?.into_arc())
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct EditState {
     worktree_id: WorktreeId,
     entry_id: ProjectEntryId,
     leaf_entry_id: Option<ProjectEntryId>,
     is_dir: bool,
+    file_template: Option<FileTemplate>,
     depth: usize,
     processing_filename: Option<Arc<RelPath>>,
     previously_focused: Option<SelectedEntry>,
@@ -1161,6 +1226,24 @@ impl ProjectPanel {
             let is_remote = project.is_remote();
             let is_collab = project.is_via_collab();
             let is_local = project.is_local() || project.is_via_wsl_with_host_interop(cx);
+            let supports_csharp_templates = worktree.is_local();
+            let target_directory = if is_dir {
+                entry.path.as_ref()
+            } else {
+                entry.path.parent().unwrap_or(RelPath::empty())
+            };
+            let is_unity_project = supports_csharp_templates
+                && RelPath::from_unix_str("ProjectSettings/ProjectVersion.txt").is_ok_and(
+                    |marker| {
+                        target_directory.ancestors().any(|directory| {
+                            worktree
+                                .entry_for_path(&directory.join(marker))
+                                .is_some_and(|entry| entry.is_file())
+                        })
+                    },
+                );
+            let panel = cx.weak_entity();
+            let focus_handle = self.focus_handle.clone();
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
@@ -1203,9 +1286,49 @@ impl ProjectPanel {
                             menu.action("Search Inside", Box::new(NewSearchInDirectory))
                         })
                     } else {
-                        menu.action("New File", Box::new(NewFile))
-                            .action("New Folder", Box::new(NewDirectory))
-                            .separator()
+                        let menu = menu.submenu("New", move |menu, _, _| {
+                            let mut menu = menu
+                                .context(focus_handle.clone())
+                                .action("File", Box::new(NewFile))
+                                .action("Folder", Box::new(NewDirectory))
+                                .separator();
+                            for (label, template) in [
+                                ("C# Class", FileTemplate::CSharp(CSharpTemplate::Class)),
+                                (
+                                    "C# Interface",
+                                    FileTemplate::CSharp(CSharpTemplate::Interface),
+                                ),
+                                ("C# Enum", FileTemplate::CSharp(CSharpTemplate::Enum)),
+                                (
+                                    "Unity Script",
+                                    FileTemplate::CSharp(CSharpTemplate::UnityScript),
+                                ),
+                                ("Markdown File", FileTemplate::Markdown),
+                                ("JSON File", FileTemplate::Json),
+                            ] {
+                                match template {
+                                    FileTemplate::CSharp(CSharpTemplate::UnityScript)
+                                        if !is_unity_project =>
+                                    {
+                                        continue;
+                                    }
+                                    FileTemplate::CSharp(_) if !supports_csharp_templates => {
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                let panel = panel.clone();
+                                menu = menu.entry(label, None, move |window, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.add_entry(false, Some(template), window, cx)
+                                        })
+                                        .log_err();
+                                });
+                            }
+                            menu
+                        });
+                        menu.separator()
                             .when(is_local, |menu| {
                                 menu.action(
                                     ui::utils::reveal_in_file_manager_label(is_remote),
@@ -2078,32 +2201,49 @@ impl ProjectPanel {
         };
         let filename = self.filename_editor.read(cx).text(cx);
         if !filename.is_empty() {
-            let trimmed_filename = filename.trim();
-            if trimmed_filename.is_empty() {
-                edit_state.validation_state =
-                    ValidationState::Error("File or directory name cannot be empty.".to_string());
-                cx.notify();
-                return;
-            }
+            let project = self.project.read(cx);
+            let template_path;
+            let filename = if let Some(template) = edit_state.file_template {
+                template_path = match template.path(&filename, project.path_style(cx)) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        edit_state.validation_state = ValidationState::Error(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
+                template_path.as_ref()
+            } else {
+                let trimmed_filename = filename.trim();
+                if trimmed_filename.is_empty() {
+                    edit_state.validation_state = ValidationState::Error(
+                        "File or directory name cannot be empty.".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
 
-            if trimmed_filename != filename {
-                edit_state.validation_state = ValidationState::Warning(
-                    "File or directory name contains leading or trailing whitespace.".to_string(),
-                );
-                cx.notify();
-                return;
-            }
-            let trimmed_filename = trimmed_filename.trim_start_matches('/');
+                if trimmed_filename != filename {
+                    edit_state.validation_state = ValidationState::Warning(
+                        "File or directory name contains leading or trailing whitespace."
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let trimmed_filename = trimmed_filename.trim_start_matches('/');
 
-            let Ok(filename) = RelPath::from_unix_str(trimmed_filename) else {
-                edit_state.validation_state = ValidationState::Warning(
-                    "File or directory name contains leading or trailing whitespace.".to_string(),
-                );
-                cx.notify();
-                return;
+                let Ok(filename) = RelPath::from_unix_str(trimmed_filename) else {
+                    edit_state.validation_state = ValidationState::Warning(
+                        "File or directory name contains leading or trailing whitespace."
+                            .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                };
+                filename
             };
 
-            let project = self.project.read(cx);
             if let Some(worktree) = project.worktree_for_id(edit_state.worktree_id, cx)
                 && let Some(entry) = worktree.read(cx).entry_for_id(edit_state.entry_id)
             {
@@ -2152,34 +2292,49 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
         let edit_state = self.state.edit_state.as_mut()?;
+        if edit_state.processing_filename.is_some() {
+            return None;
+        }
         let worktree_id = edit_state.worktree_id;
         let is_new_entry = edit_state.is_new_entry();
+        let file_template = edit_state.file_template;
         let mut filename = self.filename_editor.read(cx).text(cx);
         let path_style = self.project.read(cx).path_style(cx);
-        if path_style.is_windows() {
-            // on windows, trailing dots are ignored in paths
-            // this can cause project panel to create a new entry with a trailing dot
-            // while the actual one without the dot gets populated by the file watcher
-            filename.truncate(filename.trim_end_matches('.').len());
-        }
         if filename.trim().is_empty() {
             return None;
         }
-
-        let filename_indicates_dir = if path_style.is_windows() {
-            filename.ends_with('/') || filename.ends_with('\\')
+        let filename = if let Some(template) = file_template {
+            match template.path(&filename, path_style) {
+                Ok(path) => path,
+                Err(error) => {
+                    edit_state.validation_state = ValidationState::Error(error.to_string());
+                    cx.notify();
+                    return None;
+                }
+            }
         } else {
-            filename.ends_with('/')
+            if path_style.is_windows() {
+                // on windows, trailing dots are ignored in paths
+                // this can cause project panel to create a new entry with a trailing dot
+                // while the actual one without the dot gets populated by the file watcher
+                filename.truncate(filename.trim_end_matches('.').len());
+            }
+            if filename.trim().is_empty() {
+                return None;
+            }
+            let filename_indicates_dir = if path_style.is_windows() {
+                filename.ends_with('/') || filename.ends_with('\\')
+            } else {
+                filename.ends_with('/')
+            };
+            let filename = if path_style.is_windows() {
+                filename.trim_start_matches(&['/', '\\'])
+            } else {
+                filename.trim_start_matches('/')
+            };
+            edit_state.is_dir = edit_state.is_dir || (is_new_entry && filename_indicates_dir);
+            RelPath::new(filename.as_ref(), path_style).ok()?.into_arc()
         };
-        let filename = if path_style.is_windows() {
-            filename.trim_start_matches(&['/', '\\'])
-        } else {
-            filename.trim_start_matches('/')
-        };
-        let filename = RelPath::new(filename.as_ref(), path_style).ok()?.into_arc();
-
-        edit_state.is_dir =
-            edit_state.is_dir || (edit_state.is_new_entry() && filename_indicates_dir);
         let is_dir = edit_state.is_dir;
         let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx)?;
         let entry = worktree.read(cx).entry_for_id(edit_state.entry_id)?.clone();
@@ -2190,20 +2345,51 @@ impl ProjectPanel {
         let changes: Vec<Change>;
 
         if is_new_entry {
-            self.selection = Some(SelectedEntry {
-                worktree_id,
-                entry_id: NEW_ENTRY_ID,
-            });
             let new_path = entry.path.join(&filename);
             if worktree.read(cx).entry_for_path(&new_path).is_some() {
                 return None;
             }
+            self.selection = Some(SelectedEntry {
+                worktree_id,
+                entry_id: NEW_ENTRY_ID,
+            });
 
             edited_entry_id = NEW_ENTRY_ID;
             new_project_path = (worktree_id, new_path).into();
-            edit_task = self.project.update(cx, |project, cx| {
-                project.create_entry(new_project_path.clone(), is_dir, cx)
-            });
+            edit_task = if let Some(template) = file_template
+                && worktree.read(cx).is_local()
+            {
+                let contents = if let FileTemplate::CSharp(template) = template {
+                    let fs = self.project.read(cx).fs().clone();
+                    let snapshot = worktree.read(cx);
+                    let path = snapshot.absolutize(&new_project_path.path);
+                    let root = snapshot.abs_path();
+                    cx.background_spawn(async move {
+                        template
+                            .contents(fs.as_ref(), &path, &root)
+                            .await
+                            .into_bytes()
+                    })
+                } else {
+                    Task::ready(Vec::new())
+                };
+                let path = new_project_path.path.clone();
+                let worktree = worktree.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let contents = contents.await;
+                    worktree
+                        .update(cx, |worktree, cx| {
+                            let worktree =
+                                worktree.as_local().context("Worktree is no longer local")?;
+                            Ok::<_, anyhow::Error>(worktree.create_file(path, contents, cx))
+                        })??
+                        .await
+                })
+            } else {
+                self.project.update(cx, |project, cx| {
+                    project.create_entry(new_project_path.clone(), is_dir, cx)
+                })
+            };
             changes = vec![Change::Created(new_project_path)];
         } else {
             let new_path = match entry.path.parent() {
@@ -2252,10 +2438,10 @@ impl ProjectPanel {
                 .collect();
         };
 
+        edit_state.processing_filename = Some(filename);
         if refocus {
             window.focus(&self.focus_handle, cx);
         }
-        edit_state.processing_filename = Some(filename);
         cx.notify();
 
         Some(cx.spawn_in(window, async move |project_panel, cx| {
@@ -2411,9 +2597,18 @@ impl ProjectPanel {
         }
     }
 
+    fn is_creating_templated_file(&self) -> bool {
+        self.state.edit_state.as_ref().is_some_and(|state| {
+            state.file_template.is_some() && state.processing_filename.is_some()
+        })
+    }
+
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if cx.stop_active_drag(window) {
             self.clear_drag_state(cx);
+            return;
+        }
+        if self.is_creating_templated_file() {
             return;
         }
         self.marked_entries.clear();
@@ -2453,14 +2648,23 @@ impl ProjectPanel {
     }
 
     fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_entry(false, window, cx)
+        self.add_entry(false, None, window, cx)
     }
 
     fn new_directory(&mut self, _: &NewDirectory, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_entry(true, window, cx)
+        self.add_entry(true, None, window, cx)
     }
 
-    fn add_entry(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_entry(
+        &mut self,
+        is_dir: bool,
+        file_template: Option<FileTemplate>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_creating_templated_file() {
+            return;
+        }
         let Some((worktree_id, entry_id)) = self
             .selection
             .map(|entry| (entry.worktree_id, entry.entry_id))
@@ -2529,6 +2733,7 @@ impl ProjectPanel {
             entry_id: directory_id,
             leaf_entry_id: None,
             is_dir,
+            file_template,
             processing_filename: None,
             previously_focused: self.selection,
             depth: 0,
@@ -2568,6 +2773,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_creating_templated_file() {
+            return;
+        }
         if let Some(SelectedEntry {
             worktree_id,
             entry_id,
@@ -2595,6 +2803,7 @@ impl ProjectPanel {
                     entry_id: sub_entry_id,
                     leaf_entry_id: Some(entry_id),
                     is_dir: entry.is_dir(),
+                    file_template: None,
                     processing_filename: None,
                     previously_focused: None,
                     depth: 0,

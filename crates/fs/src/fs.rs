@@ -105,6 +105,7 @@ pub trait Fs: Send + Sync {
     async fn create_dir(&self, path: &Path) -> Result<()>;
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()>;
     async fn create_file(&self, path: &Path, options: CreateOptions) -> Result<()>;
+    async fn create_new_file(&self, path: &Path, content: Vec<u8>) -> Result<()>;
     async fn create_file_with(
         &self,
         path: &Path,
@@ -880,6 +881,29 @@ impl Fs for RealFs {
         Ok(())
     }
 
+    async fn create_new_file(&self, path: &Path, content: Vec<u8>) -> Result<()> {
+        let path = path.to_path_buf();
+        smol::unblock(move || {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            let mut temp_file = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o666))
+                .tempfile_in(parent)?;
+            #[cfg(not(unix))]
+            let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
+            temp_file.write_all(&content)?;
+            temp_file
+                .persist_noclobber(path)
+                .map_err(|error| error.error)?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn create_file_with(
         &self,
         path: &Path,
@@ -1600,6 +1624,14 @@ pub struct FakeFs {
 }
 
 #[cfg(feature = "test-support")]
+#[derive(Clone, Copy)]
+enum FakeWriteMode {
+    Update,
+    Replace,
+    CreateNew,
+}
+
+#[cfg(feature = "test-support")]
 struct FakeFsState {
     root: FakeFsEntry,
     next_inode: u64,
@@ -2188,7 +2220,8 @@ impl FakeFs {
     }
 
     pub async fn insert_file(&self, path: impl AsRef<Path>, content: Vec<u8>) {
-        self.write_file_internal(path, content, true).unwrap()
+        self.write_file_internal(path, content, FakeWriteMode::Replace)
+            .unwrap()
     }
 
     pub async fn insert_symlink(&self, path: impl AsRef<Path>, target: PathBuf) {
@@ -2214,13 +2247,13 @@ impl FakeFs {
         &self,
         path: impl AsRef<Path>,
         new_content: Vec<u8>,
-        recreate_inode: bool,
+        mode: FakeWriteMode,
     ) -> Result<()> {
         fn inner(
             this: &FakeFs,
             path: &Path,
             new_content: Vec<u8>,
-            recreate_inode: bool,
+            mode: FakeWriteMode,
         ) -> Result<()> {
             let mut state = this.state.lock();
             let path_buf = path.to_path_buf();
@@ -2242,6 +2275,13 @@ impl FakeFs {
                         });
                     }
                     btree_map::Entry::Occupied(mut e) => {
+                        if matches!(mode, FakeWriteMode::CreateNew) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!("path already exists: {path:?}"),
+                            )
+                            .into());
+                        }
                         kind = Some(PathEventKind::Changed);
                         if let FakeFsEntry::File {
                             inode,
@@ -2254,7 +2294,7 @@ impl FakeFs {
                             *mtime = new_mtime;
                             *content = new_content;
                             *len = new_len;
-                            if recreate_inode {
+                            if matches!(mode, FakeWriteMode::Replace) {
                                 *inode = new_inode;
                             }
                         } else {
@@ -2267,7 +2307,7 @@ impl FakeFs {
             state.emit_event([(path, kind)]);
             Ok(())
         }
-        inner(self, path.as_ref(), new_content, recreate_inode)
+        inner(self, path.as_ref(), new_content, mode)
     }
 
     pub fn read_file_sync(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -2598,14 +2638,14 @@ impl FakeFs {
         self.write_file_internal(
             worktrees_entry_dir.join("HEAD"),
             format!("ref: {ref_name}").into_bytes(),
-            false,
+            FakeWriteMode::Update,
         )
         .unwrap();
 
         self.write_file_internal(
             worktrees_entry_dir.join("commondir"),
             dot_git.to_string_lossy().into_owned().into_bytes(),
-            false,
+            FakeWriteMode::Update,
         )
         .unwrap();
 
@@ -2613,7 +2653,7 @@ impl FakeFs {
         self.write_file_internal(
             worktrees_entry_dir.join("gitdir"),
             worktree_dot_git.to_string_lossy().into_owned().into_bytes(),
-            false,
+            FakeWriteMode::Update,
         )
         .unwrap();
 
@@ -2623,7 +2663,7 @@ impl FakeFs {
         self.write_file_internal(
             &worktree_dot_git,
             format!("gitdir: {}", worktrees_entry_dir.display()).into_bytes(),
-            false,
+            FakeWriteMode::Update,
         )
         .unwrap();
 
@@ -3312,6 +3352,15 @@ impl Fs for FakeFs {
         Ok(())
     }
 
+    async fn create_new_file(&self, path: &Path, content: Vec<u8>) -> Result<()> {
+        self.simulate_random_delay().await;
+        let path = normalize_path(path);
+        if let Some(parent) = path.parent() {
+            self.create_dir(parent).await?;
+        }
+        self.write_file_internal(path, content, FakeWriteMode::CreateNew)
+    }
+
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()> {
         let mut state = self.state.lock();
         let file = FakeFsEntry::Symlink { target };
@@ -3339,7 +3388,7 @@ impl Fs for FakeFs {
     ) -> Result<()> {
         let mut bytes = Vec::new();
         content.read_to_end(&mut bytes).await?;
-        self.write_file_internal(path, bytes, true)?;
+        self.write_file_internal(path, bytes, FakeWriteMode::Replace)?;
         Ok(())
     }
 
@@ -3356,7 +3405,7 @@ impl Fs for FakeFs {
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).await?;
                 self.create_dir(path.parent().unwrap()).await?;
-                self.write_file_internal(&path, bytes, true)?;
+                self.write_file_internal(&path, bytes, FakeWriteMode::Replace)?;
             }
         }
         Ok(())
@@ -3582,7 +3631,7 @@ impl Fs for FakeFs {
         if let Some(path) = path.parent() {
             self.create_dir(path).await?;
         }
-        self.write_file_internal(path, data.into_bytes(), true)?;
+        self.write_file_internal(path, data.into_bytes(), FakeWriteMode::Replace)?;
         Ok(())
     }
 
@@ -3593,7 +3642,7 @@ impl Fs for FakeFs {
         if let Some(path) = path.parent() {
             self.create_dir(path).await?;
         }
-        self.write_file_internal(path, content.into_bytes(), false)?;
+        self.write_file_internal(path, content.into_bytes(), FakeWriteMode::Update)?;
         Ok(())
     }
 
@@ -3603,7 +3652,7 @@ impl Fs for FakeFs {
         if let Some(path) = path.parent() {
             self.create_dir(path).await?;
         }
-        self.write_file_internal(path, content.to_vec(), false)?;
+        self.write_file_internal(path, content.to_vec(), FakeWriteMode::Update)?;
         Ok(())
     }
 
