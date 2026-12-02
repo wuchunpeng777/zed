@@ -20,6 +20,8 @@ use crate::project_search::ProjectSearchBar;
 pub mod buffer_search;
 pub mod project_search;
 pub(crate) mod search_bar;
+mod search_everywhere;
+mod search_everywhere_providers;
 pub mod search_status_button;
 pub mod text_finder;
 
@@ -27,6 +29,7 @@ pub fn init(cx: &mut App) {
     menu::init();
     buffer_search::init(cx);
     project_search::init(cx);
+    search_everywhere::init(cx);
     text_finder::init(cx);
 }
 

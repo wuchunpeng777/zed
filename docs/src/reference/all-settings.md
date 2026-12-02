@@ -758,13 +758,14 @@ When enabled, this setting will automatically close tabs for files that have bee
 
 - Description: Whether and how to display code lenses from language servers. Code lenses show contextual information such as reference counts, implementations, and other metadata provided by the language server.
 - Setting: `code_lens`
-- Default: `off`
+- Default: `references`
 
 **Options**
 
 1. `off`: Do not query and display code lenses.
 2. `on`: Display code lenses from language servers above code elements.
 3. `menu`: Display code lenses in the code action menu.
+4. `references`: Display reference counts above declarations when a supported language server provides them.
 
 ```json [settings]
 {

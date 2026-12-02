@@ -14710,6 +14710,52 @@ async fn test_code_actions_only_kinds(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_roslyn_fades_related_unused_declaration_span(cx: &mut gpui::TestAppContext) {
+    let (_project, buffer, _handle, fake_servers) = code_action_project(&["roslyn"], cx).await;
+    let fake_server = fake_servers.first().expect("fake Roslyn server");
+    let uri = Uri::from_file_path(path!("/dir/a.ts")).unwrap();
+    let unused = "Private member 'b' is unused";
+    let range =
+        |start, end| lsp::Range::new(lsp::Position::new(0, start), lsp::Position::new(0, end));
+    let related_location = |start, end, message: &str| lsp::DiagnosticRelatedInformation {
+        location: lsp::Location::new(uri.clone(), range(start, end)),
+        message: message.to_owned(),
+    };
+
+    fake_server.notify::<lsp::notification::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
+        uri: uri.clone(),
+        version: None,
+        diagnostics: vec![lsp::Diagnostic {
+            range: range(1, 2),
+            severity: Some(DiagnosticSeverity::HINT),
+            code: Some(NumberOrString::String("IDE0051".to_owned())),
+            message: lsp::DiagnosticMessage::from(unused),
+            tags: Some(vec![lsp::DiagnosticTag::UNNECESSARY]),
+            related_information: Some(vec![
+                related_location(0, 3, unused),
+                related_location(3, 4, "Additional context"),
+            ]),
+            ..Default::default()
+        }],
+    });
+    cx.executor().run_until_parked();
+
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let faded_text: String = snapshot
+        .chunks(
+            0..snapshot.len(),
+            LanguageAwareStyling {
+                tree_sitter: false,
+                diagnostics: true,
+            },
+        )
+        .filter(|chunk| chunk.is_unnecessary)
+        .map(|chunk| chunk.text)
+        .collect();
+    assert_eq!(faded_text, "abc");
+}
+
+#[gpui::test]
 async fn test_code_actions_include_related_information(cx: &mut gpui::TestAppContext) {
     let (project, buffer, _handle, fake_servers) =
         code_action_project(&["test-language-server"], cx).await;

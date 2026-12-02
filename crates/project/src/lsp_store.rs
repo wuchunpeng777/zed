@@ -13452,6 +13452,9 @@ impl LspStore {
         let mut supporting_diagnostics = HashMap::default();
 
         let adapter = self.language_server_adapter_for_id(server_id);
+        let is_roslyn = adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.name.0.as_ref() == "roslyn");
 
         // Ensure that primary diagnostics are always the most severe
         lsp_diagnostics
@@ -13479,8 +13482,8 @@ impl LspStore {
                 .as_ref()
                 .is_some_and(|tags| tags.contains(&DiagnosticTag::UNNECESSARY));
 
-            let underline = self
-                .language_server_adapter_for_id(server_id)
+            let underline = adapter
+                .as_ref()
                 .is_none_or(|adapter| adapter.underline_diagnostic(diagnostic));
 
             if is_supporting {
@@ -13544,6 +13547,10 @@ impl LspStore {
                     for info in infos {
                         if info.location.uri == lsp_diagnostics.uri && !info.message.is_empty() {
                             let range = range_from_lsp(info.location.range);
+                            // Roslyn sends extra fading spans as related information with the same message.
+                            let fade_span = is_roslyn
+                                && is_unnecessary
+                                && info.message == diagnostic.message.as_str();
                             diagnostics.push(DiagnosticEntry {
                                 range,
                                 related_information: None,
@@ -13569,7 +13576,7 @@ impl LspStore {
                                     group_id,
                                     is_primary: false,
                                     is_disk_based,
-                                    is_unnecessary: false,
+                                    is_unnecessary: fade_span,
                                     underline,
                                     data: diagnostic.data.clone(),
                                     registration_id: registration_id.clone(),
@@ -13594,7 +13601,7 @@ impl LspStore {
                     if let Some(severity) = severity {
                         entry.diagnostic.severity = *severity;
                     }
-                    entry.diagnostic.is_unnecessary = *is_unnecessary;
+                    entry.diagnostic.is_unnecessary |= *is_unnecessary;
                     entry.related_information = related_information.clone();
                 }
             }

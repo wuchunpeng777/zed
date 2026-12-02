@@ -1,8 +1,9 @@
 use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
-    EvaluateSelectedText, FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation,
-    GoToTypeDefinition, Paste, Rename, RevealInFileManager, RunToCursor, SelectMode,
-    SelectionEffects, SelectionExt, ToDisplayPoint, ToggleCodeActions,
+    EvaluateSelectedText, FindAllReferences, FindReferencesInPanel, GoToDeclaration,
+    GoToDefinition, GoToImplementation, GoToTypeDefinition, Paste, Rename, RevealInFileManager,
+    RunToCursor, SelectMode, SelectionEffects, SelectionExt, ShowReferences, ToDisplayPoint,
+    ToggleCodeActions,
     actions::{Format, FormatSelections},
     selections_collection::SelectionsCollection,
 };
@@ -269,6 +270,11 @@ pub fn deploy_context_menu(
                 .action(
                     "Find All References",
                     Box::new(FindAllReferences::default()),
+                )
+                .action("Show References", Box::new(ShowReferences))
+                .action(
+                    "Find References in Bottom Panel",
+                    Box::new(FindReferencesInPanel),
                 )
                 .action(
                     "Show Incoming Calls",

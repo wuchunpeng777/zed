@@ -27,6 +27,12 @@ Roslyn is enabled by default. To switch to csharp-ls or OmniSharp, add the follo
 
 Note: the language name used in settings is "CSharp", not "C#".
 
+## Reference counts
+
+Roslyn displays reference counts above declarations by default. Click a count to
+open the References popup. To hide the counts, set
+`dotnet_enable_references_code_lens` to `false` in the Roslyn settings below.
+
 ## Configuration
 
 Roslyn can be configured with the following language server settings:
@@ -90,7 +96,7 @@ Roslyn can be configured with the following language server settings:
           "dotnet_compiler_diagnostics_scope": "openFiles" // or "fullSolution"
         },
         "csharp|code_lens": {
-          "dotnet_enable_references_code_lens": false,
+          "dotnet_enable_references_code_lens": true,
           "dotnet_enable_tests_code_lens": false
         },
         "csharp|auto_insert": {

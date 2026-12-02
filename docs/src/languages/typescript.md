@@ -191,7 +191,7 @@ When using `vtsls`:
 
 ## Code Lens
 
-Zed enables references and implementations code lenses for `vtsls` by default. These show reference counts and implementation counts above functions, classes, and interfaces. To use them, enable the `code_lens` setting:
+Zed enables references and implementations code lenses for `vtsls` by default. These show reference counts and implementation counts above functions, classes, and interfaces. To display both kinds, set `code_lens` to `on`:
 
 ```json [settings]
 {

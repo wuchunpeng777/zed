@@ -5874,7 +5874,7 @@ mod tests {
     fn emacs_bindings_for(keystroke: &str, context: &str, cx: &mut TestAppContext) -> Vec<String> {
         base_keymap_bindings_for(
             "keymaps/default-linux.json",
-            "keymaps/linux/emacs.json",
+            Some("keymaps/linux/emacs.json"),
             keystroke,
             context,
             cx,
@@ -5885,8 +5885,8 @@ mod tests {
     /// `context_stack`, which lists contexts outermost first, separated by ` > `.
     fn base_keymap_bindings_for(
         default_keymap: &str,
-        base_keymap: &str,
-        keystroke: &str,
+        base_keymap: Option<&str>,
+        keystrokes: &str,
         context_stack: &str,
         cx: &mut TestAppContext,
     ) -> Vec<String> {
@@ -5896,22 +5896,29 @@ mod tests {
             for binding in &mut bindings {
                 binding.set_meta(settings::KeybindSource::Default.meta());
             }
-            let mut base_bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx).unwrap();
-            for binding in &mut base_bindings {
-                binding.set_meta(settings::KeybindSource::Base.meta());
+            if let Some(base_keymap) = base_keymap {
+                let mut base_bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx)
+                        .unwrap();
+                for binding in &mut base_bindings {
+                    binding.set_meta(settings::KeybindSource::Base.meta());
+                }
+                bindings.extend(base_bindings);
             }
-            bindings.extend(base_bindings);
 
             let contexts = context_stack
                 .split(" > ")
                 .map(|context| gpui::KeyContext::parse(context).unwrap())
                 .collect::<Vec<_>>();
+            let keystrokes = keystrokes
+                .split_whitespace()
+                .map(|keystroke| {
+                    gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os)
+                        .expect("valid keystroke")
+                })
+                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
-                .bindings_for_input(
-                    &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
-                )
+                .bindings_for_input(&keystrokes, &contexts)
                 .0
                 .iter()
                 .map(|binding| binding.action().name().to_string())
@@ -5994,7 +6001,7 @@ mod tests {
             ] {
                 let bindings = base_keymap_bindings_for(
                     default_keymap,
-                    jetbrains_keymap,
+                    Some(jetbrains_keymap),
                     "shift-escape",
                     context_stack,
                     cx,
@@ -6004,6 +6011,71 @@ mod tests {
                     ["workspace::CloseActiveDock"],
                     "{jetbrains_keymap} in {context_stack}"
                 );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_double_shift_binds_search_everywhere(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, jetbrains_keymap) in [
+            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json"),
+            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json"),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+            ),
+        ] {
+            for base_keymap in [None, Some(jetbrains_keymap)] {
+                let bindings = base_keymap_bindings_for(
+                    default_keymap,
+                    base_keymap,
+                    "shift shift",
+                    "Workspace > Editor",
+                    cx,
+                );
+                assert_eq!(bindings, ["search_everywhere::Toggle"]);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_reference_shortcuts_resolve_to_distinct_actions(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for (default_keymap, jetbrains_keymap, popup_shortcut) in [
+            (
+                "keymaps/default-linux.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-f7",
+            ),
+            (
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                "cmd-alt-f7",
+            ),
+            (
+                "keymaps/default-windows.json",
+                "keymaps/linux/jetbrains.json",
+                "ctrl-alt-f7",
+            ),
+        ] {
+            for base_keymap in [None, Some(jetbrains_keymap)] {
+                for (keystroke, action) in [
+                    ("alt-f7", "editor::FindReferencesInPanel"),
+                    (popup_shortcut, "editor::ShowReferences"),
+                    ("alt-shift-f12", "editor::FindAllReferences"),
+                ] {
+                    let bindings = base_keymap_bindings_for(
+                        default_keymap,
+                        base_keymap,
+                        keystroke,
+                        "Workspace > Editor mode=full",
+                        cx,
+                    );
+                    assert_eq!(bindings, [action], "{keystroke} in {default_keymap}");
+                }
             }
         }
     }
@@ -6368,6 +6440,7 @@ mod tests {
                 "remote_debug",
                 "repl",
                 "search",
+                "search_everywhere",
                 "settings_editor",
                 "settings_profile_selector",
                 "skill_creator",

@@ -1366,6 +1366,60 @@ impl Editor {
         Some(cx.spawn(async move |_, _| Ok(references.await?.unwrap_or_default())))
     }
 
+    /// Finds uses of the declaration identified by a code lens without moving the caret.
+    pub fn find_references_locations_at(
+        &self,
+        anchor: Anchor,
+        project: &Entity<Project>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<Location>>>> {
+        let multi_buffer = self.buffer.read(cx);
+        let snapshot = multi_buffer.snapshot(cx);
+        if !snapshot.can_resolve(&anchor) {
+            return None;
+        }
+        let (declaration, buffer_snapshot) = snapshot.anchor_to_buffer_anchor(anchor)?;
+        let buffer = multi_buffer.buffer(buffer_snapshot.remote_id())?;
+        let references = project.update(cx, |project, cx| {
+            project.references(&buffer, declaration, cx)
+        });
+        Some(cx.spawn(async move |_, cx| {
+            let mut locations = references.await?.unwrap_or_default();
+            cx.update(|cx| {
+                let snapshot = buffer.read(cx).snapshot();
+                let declaration_offset = declaration.to_offset(&snapshot);
+                locations.retain(|location| {
+                    if location.buffer != buffer {
+                        return true;
+                    }
+                    let range = location.range.to_offset(&snapshot);
+                    let is_declaration = range.contains(&declaration_offset)
+                        || (range.is_empty() && range.start == declaration_offset);
+                    !is_declaration
+                });
+            });
+            Ok(locations)
+        }))
+    }
+
+    pub fn resolve_reference_lens_locations(
+        &self,
+        locations: &[lsp::Location],
+        server_id: LanguageServerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Location>>> {
+        let tasks = locations
+            .iter()
+            .cloned()
+            .map(|location| self.compute_target_location(location, server_id, window, cx))
+            .collect::<Vec<_>>();
+        cx.spawn(async move |_, _| {
+            let locations = future::try_join_all(tasks).await?;
+            Ok(locations.into_iter().flatten().collect())
+        })
+    }
+
     pub fn find_all_references(
         &mut self,
         action: &FindAllReferences,

@@ -1,19 +1,21 @@
 use std::any::TypeId;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use collections::HashMap;
 use editor::actions::{
-    FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation, GoToTypeDefinition,
+    FindAllReferences, FindReferencesInPanel, GoToDeclaration, GoToDefinition, GoToImplementation,
+    GoToTypeDefinition, ShowReferences,
 };
-use editor::hover_links::{HoverLink, OpenDefinitionLocations};
+use editor::hover_links::{HoverLink, OpenDefinitionLocations, OpenReferenceLens};
 use editor::{Editor, EditorSettings, GotoDefinitionKind, OpenResultsIn};
 use file_icons::FileIcons;
 use fuzzy::StringMatchCandidate;
 use gpui::{
-    AnyElement, App, AppContext, AsyncWindowContext, Context, DismissEvent, DispatchPhase, Entity,
-    EventEmitter, FocusHandle, Focusable, HighlightStyle, StyledText, Subscription, Task,
-    TextStyle, WeakEntity, prelude::*,
+    AnyElement, App, AppContext, AsyncWindowContext, Bounds, Context, DismissEvent, DispatchPhase,
+    Entity, EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, StyledText, Subscription,
+    Task, TextStyle, WeakEntity, anchored, point, prelude::*, size,
 };
 use language::{Buffer, HighlightId, LanguageAwareStyling};
 use picker::{Picker, PickerDelegate};
@@ -27,16 +29,15 @@ use util::ResultExt as _;
 use workspace::item::ItemSettings;
 use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
-use workspace::{ModalView, Toast, Workspace};
+use workspace::{Item, ModalView, Toast, Workspace};
+
+mod references_panel;
 
 pub fn init(cx: &mut App) {
+    references_panel::init(cx);
     cx.observe_new(register).detach();
 }
 
-/// Registers handlers for the navigation actions on each full editor. When the
-/// action resolves to [`OpenResultsIn::Picker`], we open the filterable picker;
-/// otherwise we `cx.propagate()` so the editor's own handler runs and builds a
-/// multibuffer.
 fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<Editor>) {
     if !editor.mode().is_full() {
         return;
@@ -50,6 +51,21 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
                         if phase == DispatchPhase::Bubble {
                             handle_definition_locations(
                                 action.downcast_ref().expect("definition action"),
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                );
+                window.on_action(
+                    TypeId::of::<OpenReferenceLens>(),
+                    |action, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && let Some(action) = action.downcast_ref::<OpenReferenceLens>()
+                        {
+                            find_references(
+                                &action.editor,
+                                ReferencesDestination::Lens(action),
                                 window,
                                 cx,
                             );
@@ -117,16 +133,144 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
         })
         .detach();
     editor
-        .register_action(move |action: &FindAllReferences, window, cx| {
-            handle_nav_action(
-                action.open_results_in,
-                LspPickerKind::References,
-                &handle,
-                window,
-                cx,
-            );
+        .register_action({
+            let handle = handle.clone();
+            move |action: &FindAllReferences, window, cx| {
+                handle_nav_action(
+                    action.open_results_in,
+                    LspPickerKind::References,
+                    &handle,
+                    window,
+                    cx,
+                );
+            }
         })
         .detach();
+    editor
+        .register_action({
+            let handle = handle.clone();
+            move |_: &ShowReferences, window, cx| {
+                find_references(&handle, ReferencesDestination::Popup, window, cx);
+            }
+        })
+        .detach();
+    editor
+        .register_action(move |_: &FindReferencesInPanel, window, cx| {
+            find_references(&handle, ReferencesDestination::Panel, window, cx);
+        })
+        .detach();
+}
+
+#[derive(Clone, Copy)]
+enum ReferencesDestination<'a> {
+    Popup,
+    Panel,
+    Lens(&'a OpenReferenceLens),
+}
+
+#[derive(Default)]
+struct ReferenceRequests(HashMap<WeakEntity<Workspace>, Rc<()>>);
+
+impl Global for ReferenceRequests {}
+
+fn find_references(
+    editor: &WeakEntity<Editor>,
+    destination: ReferencesDestination<'_>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(source_editor) = editor.upgrade() else {
+        return;
+    };
+    let Some(workspace) = source_editor.read(cx).workspace() else {
+        return;
+    };
+    let project = workspace.read(cx).project().clone();
+    let Some(query) = source_editor.update(cx, |editor, cx| match destination {
+        ReferencesDestination::Lens(action) => match &action.locations {
+            Some((server_id, locations)) => {
+                Some(editor.resolve_reference_lens_locations(locations, *server_id, window, cx))
+            }
+            None => editor.find_references_locations_at(action.anchor, &project, cx),
+        },
+        _ => editor.find_all_references_locations(&project, cx),
+    }) else {
+        return;
+    };
+
+    let source = source_editor.read(cx);
+    let popup_position = match destination {
+        ReferencesDestination::Popup => source.pixel_position_of_cursor(cx),
+        ReferencesDestination::Lens(action) => action.position,
+        ReferencesDestination::Panel => None,
+    };
+    let caret_bounds =
+        popup_position.and_then(|position| popup_anchor_bounds(source, position, cx));
+    let show_in_panel = matches!(destination, ReferencesDestination::Panel);
+    let editor = editor.clone();
+    let workspace = workspace.downgrade();
+    let request = Rc::new(());
+    let requests = &mut cx.default_global::<ReferenceRequests>().0;
+    requests.retain(|workspace, _| workspace.upgrade().is_some());
+    requests.insert(workspace.clone(), request.clone());
+
+    window
+        .spawn(cx, async move |cx| {
+            let locations = query.await;
+            workspace
+                .update_in(cx, |this, window, cx| {
+                    let requests = &mut cx.global_mut::<ReferenceRequests>().0;
+                    if !requests
+                        .get(&workspace)
+                        .is_some_and(|latest| Rc::ptr_eq(latest, &request))
+                    {
+                        return;
+                    }
+                    requests.remove(&workspace);
+
+                    let matches = match locations {
+                        Ok(locations) => build_location_matches(&locations, cx),
+                        Err(error) => {
+                            this.show_error(error, cx);
+                            return;
+                        }
+                    };
+                    if show_in_panel {
+                        references_panel::show(matches, None, this, window, cx);
+                    } else if matches.is_empty() {
+                        show_no_results(this, LspPickerKind::References, cx);
+                    } else if editor.upgrade().is_some() {
+                        this.toggle_modal(window, cx, move |window, cx| {
+                            LspLocationsPicker::references_popup(
+                                matches,
+                                project,
+                                editor,
+                                caret_bounds,
+                                window,
+                                cx,
+                            )
+                        });
+                    }
+                })
+                .log_err();
+        })
+        .detach();
+}
+
+fn popup_anchor_bounds(
+    editor: &Editor,
+    position: gpui::Point<Pixels>,
+    cx: &App,
+) -> Option<Bounds<Pixels>> {
+    if !editor.last_bounds()?.contains(&position) {
+        return None;
+    }
+    let settings = ThemeSettings::get_global(cx);
+    let line_height = settings.buffer_font_size(cx) * settings.line_height();
+    Some(Bounds::new(
+        point(position.x, position.y - line_height / 2.),
+        size(px(1.), line_height),
+    ))
 }
 
 /// Either opens the picker for the editor, or propagates the action so the
@@ -255,17 +399,21 @@ fn show_no_results_toast(
 ) {
     workspace
         .update(cx, |workspace, cx| {
-            struct NoLspResults;
-            workspace.show_toast(
-                Toast::new(
-                    NotificationId::unique::<NoLspResults>(),
-                    kind.empty_message(),
-                )
-                .autohide(),
-                cx,
-            );
+            show_no_results(workspace, kind, cx);
         })
         .log_err();
+}
+
+fn show_no_results(workspace: &mut Workspace, kind: LspPickerKind, cx: &mut Context<Workspace>) {
+    struct NoLspResults;
+    workspace.show_toast(
+        Toast::new(
+            NotificationId::unique::<NoLspResults>(),
+            kind.empty_message(),
+        )
+        .autohide(),
+        cx,
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +476,7 @@ impl LspPickerKind {
 
 pub struct LspLocationsPicker {
     picker: Entity<Picker<LspLocationsDelegate>>,
+    caret_bounds: Option<Bounds<Pixels>>,
     _subscription: Subscription,
 }
 
@@ -435,11 +584,39 @@ impl LspLocationsPicker {
         let preview = picker_preview::editor_preview(project.clone(), window, cx);
         let delegate = LspLocationsDelegate::new(kind, matches, project, editor, origin);
         let picker = cx.new(|cx| Picker::list_with_preview(delegate, preview, window, cx));
+        Self::with_picker(picker, None, cx)
+    }
+
+    fn references_popup(
+        matches: Vec<LocationMatch>,
+        project: Entity<Project>,
+        editor: WeakEntity<Editor>,
+        caret_bounds: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let delegate =
+            LspLocationsDelegate::new(LspPickerKind::References, matches, project, editor, None);
+        let picker = cx.new(|cx| {
+            Picker::list(delegate, window, cx)
+                .max_height(rems(17.))
+                .reopenable(false, cx)
+                .show_scrollbar(true)
+        });
+        Self::with_picker(picker, caret_bounds, cx)
+    }
+
+    fn with_picker(
+        picker: Entity<Picker<LspLocationsDelegate>>,
+        caret_bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
             cx.emit(DismissEvent);
         });
         Self {
             picker,
+            caret_bounds,
             _subscription: subscription,
         }
     }
@@ -457,10 +634,24 @@ impl Focusable for LspLocationsPicker {
 
 impl Render for LspLocationsPicker {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().child(self.picker.clone())
+        match self.caret_bounds {
+            Some(caret_bounds) => anchored()
+                .attach(caret_bounds, gpui::Anchor::BottomLeft)
+                .offset(point(px(0.), px(4.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .occlude()
+                        .child(self.picker.clone())
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                )
+                .into_any_element(),
+            None => v_flex().child(self.picker.clone()).into_any_element(),
+        }
     }
 }
 
+#[derive(Clone)]
 struct LocationMatch {
     path: ProjectPath,
     buffer: Entity<Buffer>,
@@ -603,6 +794,31 @@ impl LspLocationsDelegate {
             .detach_and_log_err(cx);
         cx.emit(DismissEvent);
     }
+
+    fn pin_to_panel(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(workspace) = self
+            .editor
+            .upgrade()
+            .and_then(|editor| editor.read(cx).workspace())
+        else {
+            return;
+        };
+        let matches = self.all_matches.clone();
+        let origin = self.origin.clone();
+        if cx.has_global::<ReferenceRequests>() {
+            cx.global_mut::<ReferenceRequests>()
+                .0
+                .remove(&workspace.downgrade());
+        }
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                if workspace.active_modal::<LspLocationsPicker>(cx).is_some() {
+                    workspace.hide_modal(window, cx);
+                }
+                references_panel::show(matches, origin, workspace, window, cx);
+            });
+        });
+    }
 }
 
 fn build_location_matches(locations: &[Location], cx: &App) -> Vec<LocationMatch> {
@@ -690,6 +906,21 @@ impl PickerDelegate for LspLocationsDelegate {
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> std::sync::Arc<str> {
         self.kind.placeholder().into()
+    }
+
+    fn searchbar_trailer(
+        &self,
+        _: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        (self.kind == LspPickerKind::References).then(|| {
+            Button::new("pin-references", "Pin to Bottom")
+                .size(ButtonSize::Compact)
+                .on_click(cx.listener(|picker, _, window, cx| {
+                    picker.delegate.pin_to_panel(window, cx);
+                }))
+                .into_any_element()
+        })
     }
 
     fn match_count(&self) -> usize {
@@ -1046,6 +1277,192 @@ mod tests {
             active_picker(&mut cx).is_none(),
             "an empty result should not open the picker"
         );
+    }
+
+    async fn single_reference_test_context(
+        cx: &mut TestAppContext,
+    ) -> (EditorLspTestContext, Arc<AtomicUsize>) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(SOURCE);
+        let requests = Arc::new(AtomicUsize::new(0));
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>({
+                let requests = requests.clone();
+                move |params, _| {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let uri = params.text_document_position.text_document.uri;
+                        Ok(Some(references(uri, &[(2, 14, 17)])))
+                    }
+                }
+            });
+        (cx, requests)
+    }
+
+    fn visible_references_panel(
+        cx: &mut EditorLspTestContext,
+    ) -> Option<Entity<references_panel::ReferencesPanel>> {
+        let workspace = cx.workspace.clone();
+        cx.update(|_, cx| {
+            let workspace = workspace.read(cx);
+            let panel = workspace.panel::<references_panel::ReferencesPanel>(cx)?;
+            let dock = workspace
+                .dock_at_position(workspace::dock::DockPosition::Bottom)
+                .read(cx);
+            let visible_panel = dock.visible_panel()?;
+            (visible_panel.panel_id() == panel.entity_id()).then_some(panel)
+        })
+    }
+
+    #[gpui::test]
+    async fn test_reference_lens_queries_its_declaration_without_moving_caret(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        let source = indoc! {r#"
+            fn main() {
+                let abc = 123;
+                let xˇyz = abc;
+            }
+        "#};
+        cx.set_state(source);
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(1, 8)
+                );
+                Ok(Some(references(
+                    params.text_document_position.text_document.uri,
+                    &[(1, 8, 11), (2, 14, 17)],
+                )))
+            });
+
+        let editor = cx.editor.clone();
+        let anchor = cx.update(|_, cx| {
+            editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .anchor_before(Point::new(1, 8))
+        });
+        cx.dispatch_action(OpenReferenceLens {
+            editor: editor.downgrade(),
+            anchor,
+            position: None,
+            locations: None,
+        });
+        cx.run_until_parked();
+
+        let popup = active_picker(&mut cx).expect("a lens should open even a single usage");
+        cx.update(|_, cx| {
+            let matches = &popup.read(cx).picker.read(cx).delegate.all_matches;
+            assert_eq!(matches.len(), 1);
+            assert_eq!(
+                matches.first().map(|location| location.line_number),
+                Some(3)
+            );
+        });
+        cx.assert_editor_state(source);
+    }
+
+    #[gpui::test]
+    async fn test_reference_lens_uses_supplied_locations_without_a_reference_request(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, requests) = single_reference_test_context(cx).await;
+        let editor = cx.editor.clone();
+        let anchor = cx.update(|_, cx| editor.read(cx).selections.newest_anchor().head());
+        let server_id = cx.lsp.server.server_id();
+        let locations = references(cx.buffer_lsp_url.clone(), &[(1, 8, 11), (2, 14, 17)]);
+        cx.dispatch_action(OpenReferenceLens {
+            editor: editor.downgrade(),
+            anchor,
+            position: None,
+            locations: Some((server_id, locations.into())),
+        });
+        cx.run_until_parked();
+
+        let popup = active_picker(&mut cx).expect("the supplied locations should open a picker");
+        cx.update(|_, cx| {
+            assert_eq!(popup.read(cx).picker.read(cx).delegate.all_matches.len(), 2);
+        });
+        cx.assert_editor_state(SOURCE);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui::test]
+    async fn test_pin_single_reference_popup_reuses_results(cx: &mut TestAppContext) {
+        let (mut cx, requests) = single_reference_test_context(cx).await;
+        cx.dispatch_action(editor::actions::ShowReferences);
+        cx.run_until_parked();
+        let popup = active_picker(&mut cx).expect("Show References opens even a single result");
+        assert!(visible_references_panel(&mut cx).is_none());
+        let picker = cx.update(|_, cx| popup.read(cx).picker.clone());
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.delegate.pin_to_panel(window, cx));
+        });
+        cx.run_until_parked();
+
+        assert!(active_picker(&mut cx).is_none());
+        let panel = visible_references_panel(&mut cx).expect("pinning opens the bottom panel");
+        cx.update(|_, cx| {
+            assert_eq!(panel.read(cx).result_count(), 1);
+            assert_eq!(panel.read(cx).file_count(), 1);
+        });
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    async fn test_find_reference_in_panel_navigates_and_preserves_results(cx: &mut TestAppContext) {
+        let (mut cx, requests) = single_reference_test_context(cx).await;
+        cx.dispatch_action(editor::actions::FindReferencesInPanel);
+        cx.run_until_parked();
+
+        assert!(active_picker(&mut cx).is_none());
+        let panel = visible_references_panel(&mut cx).expect("the bottom panel should be visible");
+        cx.update(|window, cx| {
+            assert_eq!(panel.read(cx).result_count(), 1);
+            panel.update(cx, |panel, cx| panel.open_selected(window, cx));
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state(indoc! {r#"
+            fn main() {
+                let abc = 123;
+                let xyz = «abcˇ»;
+            }
+        "#});
+        assert_eq!(visible_references_panel(&mut cx), Some(panel.clone()));
+
+        let workspace = cx.workspace.clone();
+        cx.update(|window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.close_panel::<references_panel::ReferencesPanel>(window, cx);
+            });
+        });
+        assert!(visible_references_panel(&mut cx).is_none());
+        cx.dispatch_action(references_panel::ToggleReferencesPanel);
+        cx.run_until_parked();
+        assert_eq!(visible_references_panel(&mut cx), Some(panel.clone()));
+        assert_eq!(cx.update(|_, cx| panel.read(cx).result_count()), 1);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]

@@ -29,6 +29,15 @@ use workspace::pane::NavigationEntry;
 #[action(no_json, no_register)]
 pub struct OpenDefinitionLocations(pub Arc<DefinitionLocations>);
 
+#[derive(Clone, PartialEq, Action)]
+#[action(no_json, no_register)]
+pub struct OpenReferenceLens {
+    pub editor: WeakEntity<Editor>,
+    pub anchor: Anchor,
+    pub position: Option<gpui::Point<Pixels>>,
+    pub locations: Option<(LanguageServerId, Arc<[lsp::Location]>)>,
+}
+
 pub struct DefinitionLocations {
     pub editor: WeakEntity<Editor>,
     pub position: Anchor,

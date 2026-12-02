@@ -544,6 +544,8 @@ actions!(
         ToggleAllDiffHunks,
         /// Expands macros recursively at cursor position.
         ExpandMacroRecursively,
+        /// Finds references to the symbol at cursor in the bottom panel.
+        FindReferencesInPanel,
         /// Finds the next match in the search.
         FindNextMatch,
         /// Finds the previous match in the search.
@@ -862,6 +864,8 @@ actions!(
         ShowCharacterPalette,
         /// Shows edit prediction at cursor.
         ShowEditPrediction,
+        /// Shows references to the symbol at cursor in a popup.
+        ShowReferences,
         /// Shows signature help for the current function.
         ShowSignatureHelp,
         /// Shows word completions.

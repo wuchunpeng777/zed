@@ -451,7 +451,9 @@
   //      "code_lens": "on",
   // 3. Display code lenses in the code action menu.
   //      "code_lens": "menu",
-  "code_lens": "off",
+  // 4. Display reference counts above declarations when the language server provides them.
+  //      "code_lens": "references",
+  "code_lens": "references",
   // What to do when go to definition yields no results.
   //
   // 1. Do nothing: `none`
@@ -2801,6 +2803,13 @@
   },
   // LSP Specific settings.
   "lsp": {
+    "roslyn": {
+      "settings": {
+        "csharp|code_lens": {
+          "dotnet_enable_references_code_lens": true,
+        },
+      },
+    },
     // Specify the LSP name as a key here.
     // "rust-analyzer": {
     //     // A special flag for rust-analyzer integration, to use server-provided tasks

@@ -2773,8 +2773,9 @@ impl Editor {
             editor.colors = Some(LspColorData::new(cx));
             editor.use_document_folding_ranges = true;
             editor.inlay_hints = Some(LspInlayHintData::new(inlay_hint_settings));
-            if editor.enable_code_lens && EditorSettings::get_global(cx).code_lens.inline() {
-                editor.code_lens = Some(CodeLensState::default());
+            let code_lens_mode = EditorSettings::get_global(cx).code_lens;
+            if editor.enable_code_lens && code_lens_mode.inline() {
+                editor.code_lens = Some(CodeLensState::new(code_lens_mode));
             }
 
             if let Some(buffer) = multi_buffer.read(cx).as_singleton() {
@@ -10582,12 +10583,12 @@ impl Editor {
                 self.refresh_document_colors(None, window, cx);
             }
 
-            let code_lens_inline =
-                self.enable_code_lens && EditorSettings::get_global(cx).code_lens.inline();
-            let was_inline = self.code_lens.is_some();
-            if code_lens_inline != was_inline {
-                self.toggle_code_lens(code_lens_inline, window, cx);
-            }
+            let code_lens_mode = if self.enable_code_lens {
+                EditorSettings::get_global(cx).code_lens
+            } else {
+                settings::CodeLens::Off
+            };
+            self.set_inline_code_lens(code_lens_mode, window, cx);
 
             let lsp_document_links_enabled = EditorSettings::get_global(cx).lsp_document_links;
             if lsp_document_links_enabled != self.lsp_document_links.enabled {
