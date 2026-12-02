@@ -1,6 +1,5 @@
 use std::any::TypeId;
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use collections::HashMap;
@@ -17,11 +16,11 @@ use gpui::{
     Entity, EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, StyledText, Subscription,
     Task, TextStyle, WeakEntity, anchored, point, prelude::*, size,
 };
-use language::{Buffer, HighlightId, LanguageAwareStyling};
+use language::{Buffer, CharKind, HighlightId, LanguageAwareStyling};
 use picker::{Picker, PickerDelegate};
 use project::{Location, LocationLink, Project, ProjectPath};
 use settings::{GoToDefinitionFallback, Settings as _};
-use text::{Anchor, Point};
+use text::{Anchor, Point, ToPoint as _};
 use theme_settings::ThemeSettings;
 use ui::{Divider, FluentBuilder};
 use ui::{ListItem, ListItemSpacing, prelude::*};
@@ -32,6 +31,7 @@ use workspace::pane::NavigationEntry;
 use workspace::{Item, ModalView, Toast, Workspace};
 
 mod references_panel;
+use references_panel::OpenReferenceTab;
 
 pub fn init(cx: &mut App) {
     references_panel::init(cx);
@@ -168,10 +168,95 @@ enum ReferencesDestination<'a> {
     Lens(&'a OpenReferenceLens),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceQueryKind {
+    References,
+    Usages,
+    SuppliedLocations,
+}
+
+#[derive(Clone)]
+struct ReferenceQuery {
+    title: SharedString,
+    tooltip: SharedString,
+    order: u64,
+    source: Option<(Entity<Buffer>, Anchor)>,
+    kind: ReferenceQueryKind,
+}
+
+impl ReferenceQuery {
+    fn at(editor: &Editor, position: editor::Anchor, kind: ReferenceQueryKind, cx: &App) -> Self {
+        let mut query = Self {
+            title: "References".into(),
+            tooltip: "References".into(),
+            order: 0,
+            source: None,
+            kind,
+        };
+        let multi_buffer = editor.buffer().read(cx);
+        let snapshot = multi_buffer.snapshot(cx);
+        if !snapshot.can_resolve(&position) {
+            return query;
+        }
+        let Some((position, snapshot)) = snapshot.anchor_to_buffer_anchor(position) else {
+            return query;
+        };
+        let Some(buffer) = multi_buffer.buffer(snapshot.remote_id()) else {
+            return query;
+        };
+        let (word, word_kind) = snapshot.surrounding_word(position, None);
+        let position = if word_kind == Some(CharKind::Word) {
+            query.title = snapshot
+                .text_for_range(word.clone())
+                .collect::<String>()
+                .into();
+            snapshot.anchor_after(word.start)
+        } else {
+            position
+        };
+        let point = position.to_point(snapshot);
+        if let Some(file) = snapshot.file() {
+            let path = file.full_path(cx);
+            query.tooltip =
+                format!("{} — {}:{}", query.title, path.display(), point.row + 1).into();
+        } else {
+            query.tooltip = query.title.clone();
+        }
+        query.source = Some((buffer, position));
+        query
+    }
+
+    fn matches_source(&self, other: &Self, cx: &App) -> bool {
+        let (Some((buffer, position)), Some((other_buffer, other_position))) =
+            (&self.source, &other.source)
+        else {
+            return false;
+        };
+        if self.kind != other.kind || self.title != other.title || buffer != other_buffer {
+            return false;
+        }
+        let snapshot = buffer.read(cx).snapshot();
+        snapshot.can_resolve(position)
+            && snapshot.can_resolve(other_position)
+            && snapshot.summary_for_anchor::<usize>(position)
+                == snapshot.summary_for_anchor::<usize>(other_position)
+    }
+}
+
 #[derive(Default)]
-struct ReferenceRequests(HashMap<WeakEntity<Workspace>, Rc<()>>);
+struct ReferenceRequests {
+    latest: HashMap<WeakEntity<Workspace>, u64>,
+    next_order: u64,
+}
 
 impl Global for ReferenceRequests {}
+
+impl ReferenceRequests {
+    fn next_order(&mut self) -> u64 {
+        self.next_order += 1;
+        self.next_order
+    }
+}
 
 fn find_references(
     editor: &WeakEntity<Editor>,
@@ -186,6 +271,22 @@ fn find_references(
         return;
     };
     let project = workspace.read(cx).project().clone();
+    let source = source_editor.read(cx);
+    let (anchor, query_kind) = match destination {
+        ReferencesDestination::Lens(action) => (
+            action.anchor,
+            if action.locations.is_some() {
+                ReferenceQueryKind::SuppliedLocations
+            } else {
+                ReferenceQueryKind::Usages
+            },
+        ),
+        _ => (
+            source.selections.newest_anchor().head(),
+            ReferenceQueryKind::References,
+        ),
+    };
+    let mut reference_query = ReferenceQuery::at(source, anchor, query_kind, cx);
     let Some(query) = source_editor.update(cx, |editor, cx| match destination {
         ReferencesDestination::Lens(action) => match &action.locations {
             Some((server_id, locations)) => {
@@ -209,24 +310,27 @@ fn find_references(
     let show_in_panel = matches!(destination, ReferencesDestination::Panel);
     let editor = editor.clone();
     let workspace = workspace.downgrade();
-    let request = Rc::new(());
-    let requests = &mut cx.default_global::<ReferenceRequests>().0;
-    requests.retain(|workspace, _| workspace.upgrade().is_some());
-    requests.insert(workspace.clone(), request.clone());
+    let requests = cx.default_global::<ReferenceRequests>();
+    reference_query.order = requests.next_order();
+    requests
+        .latest
+        .retain(|workspace, _| workspace.upgrade().is_some());
+    requests
+        .latest
+        .insert(workspace.clone(), reference_query.order);
 
     window
         .spawn(cx, async move |cx| {
             let locations = query.await;
             workspace
                 .update_in(cx, |this, window, cx| {
-                    let requests = &mut cx.global_mut::<ReferenceRequests>().0;
-                    if !requests
-                        .get(&workspace)
-                        .is_some_and(|latest| Rc::ptr_eq(latest, &request))
-                    {
+                    let latest = &mut cx.global_mut::<ReferenceRequests>().latest;
+                    let should_activate = latest.get(&workspace) == Some(&reference_query.order);
+                    if should_activate {
+                        latest.remove(&workspace);
+                    } else if !show_in_panel {
                         return;
                     }
-                    requests.remove(&workspace);
 
                     let matches = match locations {
                         Ok(locations) => build_location_matches(&locations, cx),
@@ -236,12 +340,26 @@ fn find_references(
                         }
                     };
                     if show_in_panel {
-                        references_panel::show(matches, None, this, window, cx);
+                        let disposition = if should_activate {
+                            OpenReferenceTab::Activate
+                        } else {
+                            OpenReferenceTab::Background
+                        };
+                        references_panel::show(
+                            reference_query,
+                            matches,
+                            None,
+                            disposition,
+                            this,
+                            window,
+                            cx,
+                        );
                     } else if matches.is_empty() {
                         show_no_results(this, LspPickerKind::References, cx);
                     } else if editor.upgrade().is_some() {
                         this.toggle_modal(window, cx, move |window, cx| {
                             LspLocationsPicker::references_popup(
+                                reference_query,
                                 matches,
                                 project,
                                 editor,
@@ -344,6 +462,7 @@ fn handle_definition_locations(
                 project,
                 action.editor.clone(),
                 action.origin.clone(),
+                None,
                 window,
                 cx,
             )
@@ -517,6 +636,23 @@ impl LspLocationsPicker {
             // the query below falls back to references.
             let invoked_kind = kind;
             let mut kind = kind;
+            let reference_query = |kind, cx: &mut AsyncWindowContext| {
+                if kind == LspPickerKind::References {
+                    editor
+                        .read_with(cx, |editor, cx| {
+                            ReferenceQuery::at(
+                                editor,
+                                editor.selections.newest_anchor().head(),
+                                ReferenceQueryKind::References,
+                                cx,
+                            )
+                        })
+                        .log_err()
+                } else {
+                    None
+                }
+            };
+            let mut query = reference_query(kind, cx);
 
             // Count on the built matches (not raw locations): they are deduped by
             // range and exclude fileless results, so a single distinct result
@@ -533,6 +669,7 @@ impl LspLocationsPicker {
                 && fallback == GoToDefinitionFallback::FindAllReferences
             {
                 kind = LspPickerKind::References;
+                query = reference_query(kind, cx);
                 let Some(references) =
                     run_picker_matches(kind, &editor, &workspace, &project, cx).await
                 else {
@@ -564,7 +701,7 @@ impl LspLocationsPicker {
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     workspace.toggle_modal(window, cx, |window, cx| {
-                        Self::new(kind, matches, project, editor, None, window, cx)
+                        Self::new(kind, matches, project, editor, None, query, window, cx)
                     });
                 })
                 .log_err();
@@ -578,16 +715,19 @@ impl LspLocationsPicker {
         project: Entity<Project>,
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
+        reference_query: Option<ReferenceQuery>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let preview = picker_preview::editor_preview(project.clone(), window, cx);
-        let delegate = LspLocationsDelegate::new(kind, matches, project, editor, origin);
+        let delegate =
+            LspLocationsDelegate::new(kind, matches, project, editor, origin, reference_query);
         let picker = cx.new(|cx| Picker::list_with_preview(delegate, preview, window, cx));
         Self::with_picker(picker, None, cx)
     }
 
     fn references_popup(
+        query: ReferenceQuery,
         matches: Vec<LocationMatch>,
         project: Entity<Project>,
         editor: WeakEntity<Editor>,
@@ -595,8 +735,14 @@ impl LspLocationsPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let delegate =
-            LspLocationsDelegate::new(LspPickerKind::References, matches, project, editor, None);
+        let delegate = LspLocationsDelegate::new(
+            LspPickerKind::References,
+            matches,
+            project,
+            editor,
+            None,
+            Some(query),
+        );
         let picker = cx.new(|cx| {
             Picker::list(delegate, window, cx)
                 .max_height(rems(17.))
@@ -676,6 +822,7 @@ struct LspLocationsDelegate {
     project: Entity<Project>,
     editor: WeakEntity<Editor>,
     origin: Option<NavigationEntry>,
+    reference_query: Option<ReferenceQuery>,
     all_matches: Vec<LocationMatch>,
     candidates: Arc<[StringMatchCandidate]>,
     matches: Vec<usize>,
@@ -691,6 +838,7 @@ impl LspLocationsDelegate {
         project: Entity<Project>,
         editor: WeakEntity<Editor>,
         origin: Option<NavigationEntry>,
+        reference_query: Option<ReferenceQuery>,
     ) -> Self {
         // Match against the line text and the file path, mirroring the fuzzy
         // matching every other Zed picker uses.
@@ -714,6 +862,7 @@ impl LspLocationsDelegate {
             project,
             editor,
             origin,
+            reference_query,
             all_matches,
             candidates,
             matches,
@@ -796,6 +945,9 @@ impl LspLocationsDelegate {
     }
 
     fn pin_to_panel(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(mut query) = self.reference_query.clone() else {
+            return;
+        };
         let Some(workspace) = self
             .editor
             .upgrade()
@@ -805,17 +957,23 @@ impl LspLocationsDelegate {
         };
         let matches = self.all_matches.clone();
         let origin = self.origin.clone();
-        if cx.has_global::<ReferenceRequests>() {
-            cx.global_mut::<ReferenceRequests>()
-                .0
-                .remove(&workspace.downgrade());
-        }
+        let requests = cx.default_global::<ReferenceRequests>();
+        requests.latest.remove(&workspace.downgrade());
+        query.order = requests.next_order();
         window.defer(cx, move |window, cx| {
             workspace.update(cx, |workspace, cx| {
                 if workspace.active_modal::<LspLocationsPicker>(cx).is_some() {
                     workspace.hide_modal(window, cx);
                 }
-                references_panel::show(matches, origin, workspace, window, cx);
+                references_panel::show(
+                    query,
+                    matches,
+                    origin,
+                    OpenReferenceTab::Pin,
+                    workspace,
+                    window,
+                    cx,
+                );
             });
         });
     }
@@ -913,7 +1071,7 @@ impl PickerDelegate for LspLocationsDelegate {
         _: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
-        (self.kind == LspPickerKind::References).then(|| {
+        self.reference_query.as_ref().map(|_| {
             Button::new("pin-references", "Pin to Bottom")
                 .size(ButtonSize::Compact)
                 .on_click(cx.listener(|picker, _, window, cx| {
@@ -1424,10 +1582,114 @@ mod tests {
         assert!(active_picker(&mut cx).is_none());
         let panel = visible_references_panel(&mut cx).expect("pinning opens the bottom panel");
         cx.update(|_, cx| {
+            assert_eq!(panel.read(cx).tab_count(), 1);
+            assert!(panel.read(cx).active_tab_is_pinned());
             assert_eq!(panel.read(cx).result_count(), 1);
             assert_eq!(panel.read(cx).file_count(), 1);
         });
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    async fn test_reference_tabs_keep_pinned_results_and_reuse_unpinned_queries(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::init);
+        let mut cx = rust_cx(
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state(indoc! {r#"
+            fn main() {
+                let alˇpha = 1;
+                let beta = 2;
+                let _ = alpha;
+                let _ = beta + beta;
+            }
+        "#});
+        let alpha_requests = Arc::new(AtomicUsize::new(0));
+        let beta_requests = Arc::new(AtomicUsize::new(0));
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>({
+                let alpha_requests = alpha_requests.clone();
+                let beta_requests = beta_requests.clone();
+                move |params, _| {
+                    let position = params.text_document_position.position;
+                    let ranges: &[(u32, u32, u32)] = match position.line {
+                        1 => match alpha_requests.fetch_add(1, Ordering::SeqCst) {
+                            0 => &[(3, 12, 17)],
+                            1 => &[(1, 8, 13), (3, 12, 17)],
+                            _ => &[],
+                        },
+                        2 => {
+                            beta_requests.fetch_add(1, Ordering::SeqCst);
+                            &[(2, 8, 12), (4, 12, 16), (4, 19, 23)]
+                        }
+                        _ => panic!("unexpected reference query position {position:?}"),
+                    };
+                    async move {
+                        Ok(Some(references(
+                            params.text_document_position.text_document.uri,
+                            ranges,
+                        )))
+                    }
+                }
+            });
+
+        fn query(cx: &mut EditorLspTestContext, at: Point) {
+            cx.update_editor(|editor, window, cx| {
+                editor.focus_handle(cx).focus(window, cx);
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([at..at]);
+                });
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(editor::actions::FindReferencesInPanel);
+            cx.run_until_parked();
+        }
+
+        query(&mut cx, Point::new(1, 9));
+        query(&mut cx, Point::new(2, 9));
+        let panel =
+            visible_references_panel(&mut cx).expect("the references panel should be visible");
+        cx.update(|_, cx| {
+            assert_eq!(panel.read(cx).tab_count(), 2);
+            assert_eq!(panel.read(cx).active_tab_index(), Some(1));
+            assert_eq!(panel.read(cx).result_count(), 3);
+            panel.update(cx, |panel, cx| panel.activate_tab(0, cx));
+            assert_eq!(panel.read(cx).result_count(), 1);
+        });
+        assert_eq!(alpha_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(beta_requests.load(Ordering::SeqCst), 1);
+
+        query(&mut cx, Point::new(1, 11));
+        cx.update(|_, cx| {
+            assert_eq!(panel.read(cx).tab_count(), 2);
+            assert_eq!(panel.read(cx).active_tab_index(), Some(0));
+            assert_eq!(panel.read(cx).result_count(), 2);
+            panel.update(cx, |panel, cx| panel.toggle_active_tab_pin(cx));
+            assert!(panel.read(cx).active_tab_is_pinned());
+        });
+
+        query(&mut cx, Point::new(1, 9));
+        cx.update(|_, cx| {
+            assert_eq!(panel.read(cx).tab_count(), 3);
+            assert_eq!(panel.read(cx).active_tab_index(), Some(2));
+            assert_eq!(panel.read(cx).result_count(), 0);
+            assert!(!panel.read(cx).active_tab_is_pinned());
+            panel.update(cx, |panel, cx| panel.activate_tab(0, cx));
+            assert_eq!(panel.read(cx).result_count(), 2);
+            assert!(panel.read(cx).active_tab_is_pinned());
+            panel.update(cx, |panel, cx| panel.close_tab(2, cx));
+            assert_eq!(panel.read(cx).tab_count(), 2);
+            assert_eq!(panel.read(cx).active_tab_index(), Some(0));
+        });
+        assert_eq!(alpha_requests.load(Ordering::SeqCst), 3);
+        assert_eq!(beta_requests.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]
