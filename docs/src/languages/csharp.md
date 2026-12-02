@@ -27,6 +27,24 @@ Roslyn is enabled by default. To switch to csharp-ls or OmniSharp, add the follo
 
 Note: the language name used in settings is "CSharp", not "C#".
 
+## Postfix completion
+
+Type a dot and choose a postfix template from the completion menu to transform
+the preceding expression. Select the result with Tab or Enter, then use Tab to
+move through any placeholders.
+
+| Example | Expansion |
+| --- | --- |
+| `GetComponent<Rigidbody>().var` | Declare a local variable initialized to the expression. |
+| `isReady.if` | Wrap the expression in an `if` block. |
+| `target.null` | Wrap the expression in a null check. |
+| `GetItems().foreach` | Iterate over the expression in a `foreach` loop. |
+
+## Quick Definition
+
+Run {#action editor::QuickDefinition} to preview the definition at the cursor.
+Press Escape to close the preview or Enter to open the selected definition.
+
 ## Reference counts
 
 Roslyn displays reference counts above declarations by default. Click a count to

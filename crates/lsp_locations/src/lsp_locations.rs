@@ -5,7 +5,7 @@ use std::sync::Arc;
 use collections::HashMap;
 use editor::actions::{
     FindAllReferences, FindReferencesInPanel, GoToDeclaration, GoToDefinition, GoToImplementation,
-    GoToTypeDefinition, ShowReferences,
+    GoToTypeDefinition, QuickDefinition, ShowReferences,
 };
 use editor::hover_links::{HoverLink, OpenDefinitionLocations, OpenReferenceLens};
 use editor::{Editor, EditorSettings, GotoDefinitionKind, OpenResultsIn};
@@ -30,6 +30,7 @@ use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 use workspace::{Item, ModalView, Toast, Workspace};
 
+mod quick_definition;
 mod references_panel;
 use references_panel::OpenReferenceTab;
 
@@ -76,6 +77,14 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
         })
         .detach();
     let handle = cx.entity().downgrade();
+    editor
+        .register_action({
+            let handle = handle.clone();
+            move |_: &QuickDefinition, window, cx| {
+                quick_definition::open(&handle, window, cx);
+            }
+        })
+        .detach();
     editor
         .register_action({
             let handle = handle.clone();

@@ -567,6 +567,7 @@
       "shift-f8": ["editor::GoToPreviousDiagnostic", { "severity": { "min": "hint", "max": "error" } }],
       "f2": "editor::Rename",
       "f12": "editor::GoToDefinition",
+      "ctrl-alt-f12": "editor::QuickDefinition",
       "alt-f12": "editor::GoToDefinitionSplit",
       "ctrl-shift-f10": "editor::GoToDefinitionSplit",
       "ctrl-f12": "editor::GoToTypeDefinition",
@@ -1267,6 +1268,15 @@
     "bindings": {
       "enter": "menu::Confirm",
       "escape": "menu::Cancel",
+    },
+  },
+  {
+    "context": "QuickDefinition || (QuickDefinition > Editor)",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
     },
   },
   {

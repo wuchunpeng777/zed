@@ -1,9 +1,9 @@
 use crate::{
     Copy, CopyAndTrim, CopyPermalinkToLine, Cut, DisplayPoint, DisplaySnapshot, Editor,
     EvaluateSelectedText, FindAllReferences, FindReferencesInPanel, GoToDeclaration,
-    GoToDefinition, GoToImplementation, GoToTypeDefinition, Paste, Rename, RevealInFileManager,
-    RunToCursor, SelectMode, SelectionEffects, SelectionExt, ShowReferences, ToDisplayPoint,
-    ToggleCodeActions,
+    GoToDefinition, GoToImplementation, GoToTypeDefinition, Paste, QuickDefinition, Rename,
+    RevealInFileManager, RunToCursor, SelectMode, SelectionEffects, SelectionExt, ShowReferences,
+    ToDisplayPoint, ToggleCodeActions,
     actions::{Format, FormatSelections},
     selections_collection::SelectionsCollection,
 };
@@ -258,6 +258,7 @@ pub fn deploy_context_menu(
                     |builder| builder.separator(),
                 )
                 .action("Go to Definition", Box::new(GoToDefinition::default()))
+                .action("Quick Definition", Box::new(QuickDefinition))
                 .action("Go to Declaration", Box::new(GoToDeclaration::default()))
                 .action(
                     "Go to Type Definition",

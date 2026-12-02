@@ -1,5 +1,7 @@
 use super::*;
 
+mod csharp_postfix;
+
 enum CSharpMethodCompletion {
     InsertParentheses,
     EnterParentheses(Vec<Anchor>),
@@ -323,6 +325,9 @@ impl Editor {
         let query: Option<Arc<String>> =
             Self::completion_query(&multibuffer_snapshot, multibuffer_position)
                 .map(|query| query.into());
+        let single_caret = self.selections.count() == 1
+            && anchor.start.to_offset(&multibuffer_snapshot)
+                == anchor.end.to_offset(&multibuffer_snapshot);
 
         drop(multibuffer_snapshot);
 
@@ -358,6 +363,15 @@ impl Editor {
             completions_source,
             Some(CompletionsMenuSource::SnippetsOnly)
         );
+        let postfix_completions =
+            if matches!(requested_source, None | Some(CompletionsMenuSource::Normal))
+                && self.mode().is_full()
+                && single_caret
+            {
+                csharp_postfix::completions(&buffer_snapshot, buffer_position)
+            } else {
+                Vec::new()
+            };
 
         if let Some(CodeContextMenu::Completions(menu)) = self.context_menu.borrow_mut().as_mut() {
             if filter_completions {
@@ -373,7 +387,15 @@ impl Editor {
             // When `is_incomplete` is false, no need to re-query completions when the current query
             // is a suffix of the initial query.
             let was_complete = !menu.is_incomplete;
-            if was_complete && !was_snippets_only {
+            if was_complete
+                && !was_snippets_only
+                && postfix_completions.is_empty()
+                && !menu
+                    .completions
+                    .borrow()
+                    .iter()
+                    .any(csharp_postfix::is_postfix)
+            {
                 // If the new query is a suffix of the old query (typing more characters) and
                 // the previous result was complete, the existing completions can be filtered.
                 //
@@ -625,6 +647,7 @@ impl Editor {
                     .into_iter()
                     .flat_map(|response| response.completions),
             );
+            completions.extend(postfix_completions);
 
             let menu = if completions.is_empty() {
                 None
@@ -802,7 +825,7 @@ impl Editor {
             mat.candidate_id
         };
 
-        let completion = completions_menu
+        let mut completion = completions_menu
             .completions
             .borrow()
             .get(candidate_id)?
@@ -813,12 +836,32 @@ impl Editor {
         let multibuffer_snapshot = self.buffer.read(cx).snapshot(cx);
         let (initial_position, _) =
             multibuffer_snapshot.anchor_to_buffer_anchor(completions_menu.initial_position)?;
+        let cursor_position = if csharp_postfix::is_postfix(&completion) {
+            let selection = self.selections.newest_anchor();
+            if self.selections.count() != 1
+                || selection.start.to_offset(&multibuffer_snapshot)
+                    != selection.end.to_offset(&multibuffer_snapshot)
+                || intent.is_compose()
+            {
+                return None;
+            }
+            let (cursor, _) = multibuffer_snapshot.anchor_to_buffer_anchor(selection.head())?;
+            if cursor.buffer_id != initial_position.buffer_id {
+                return None;
+            }
+            completion = csharp_postfix::completions(&buffer_handle.read(cx).snapshot(), cursor)
+                .into_iter()
+                .find(|candidate| candidate.label.text == completion.label.text)?;
+            cursor
+        } else {
+            initial_position
+        };
 
         let CompletionEdit {
             mut new_text,
             mut snippet,
             replace_range,
-        } = process_completion_for_edit(&completion, intent, &buffer_handle, &initial_position, cx);
+        } = process_completion_for_edit(&completion, intent, &buffer_handle, &cursor_position, cx);
 
         let buffer = buffer_handle.read(cx).snapshot();
         let newest_selection = self.selections.newest_anchor();

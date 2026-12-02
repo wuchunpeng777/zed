@@ -614,6 +614,8 @@ actions!(
         GoToDeclarationSplit,
         /// Goes to definition in a split pane.
         GoToDefinitionSplit,
+        /// Previews the symbol definition without leaving the current editor.
+        QuickDefinition,
         /// Goes to the next diff hunk.
         GoToHunk,
         /// Goes to the previous diff hunk.

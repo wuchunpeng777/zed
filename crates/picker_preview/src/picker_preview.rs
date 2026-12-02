@@ -24,8 +24,25 @@ pub fn editor_preview(
     window: &mut Window,
     cx: &mut App,
 ) -> Arc<dyn PreviewBackend> {
+    create_editor_preview(project, false, window, cx)
+}
+
+pub fn scrollable_editor_preview(
+    project: Entity<Project>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Arc<dyn PreviewBackend> {
+    create_editor_preview(project, true, window, cx)
+}
+
+fn create_editor_preview(
+    project: Entity<Project>,
+    scrollable: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Arc<dyn PreviewBackend> {
     Arc::new(EditorPreviewHandle(
-        cx.new(|cx| EditorPreview::new(project, window, cx)),
+        cx.new(|cx| EditorPreview::new(project, scrollable, window, cx)),
     ))
 }
 
@@ -61,6 +78,7 @@ struct EditorPreview {
     /// When set show a text message instead of a preview
     message: Option<HighlightedText>,
     preview_editor: Entity<Editor>,
+    scrollable: bool,
     // An empty-EOF match should keep highlighting one row even after it gains text.
     single_row_highlight_anchor: Option<Anchor>,
     /// Store the load preview task so we have only one at the time
@@ -69,7 +87,12 @@ struct EditorPreview {
 }
 
 impl EditorPreview {
-    fn new(project: Entity<Project>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        project: Entity<Project>,
+        scrollable: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let preview_editor = cx.new(|cx: &mut Context<Editor>| {
             let capability = language::Capability::ReadWrite; // Later narrowed per buffer
             let multi_buffer = cx.new(|_| MultiBuffer::without_headers(capability));
@@ -80,7 +103,9 @@ impl EditorPreview {
             // as one big <send to multibuffer> button.
             editor.set_read_only(true);
             editor.set_input_enabled(false);
-            editor.scroll_manager.set_forbid_vertical_scroll(true);
+            editor
+                .scroll_manager
+                .set_forbid_vertical_scroll(!scrollable);
             editor.disable_scrollbars_and_minimap(window, cx);
             editor.disable_inline_diagnostics();
             editor.disable_diagnostics(cx);
@@ -110,6 +135,7 @@ impl EditorPreview {
         let mut this = Self {
             project,
             preview_editor,
+            scrollable,
             _worktree: None,
             message: None,
             single_row_highlight_anchor: None,
@@ -261,12 +287,15 @@ impl EditorPreview {
             let multi_buffer = editor.buffer().clone();
             multi_buffer.update(cx, |multi_buffer, cx| {
                 multi_buffer.clear(cx);
-                multi_buffer.set_excerpts_for_buffer(
-                    buffer,
-                    [Point::new(focus_row, 0)..Point::new(focus_row, 0)],
-                    max_visible_rows,
-                    cx,
-                );
+                let (range, context_lines) = if self.scrollable {
+                    (Point::zero()..snapshot.max_point(), 0)
+                } else {
+                    (
+                        Point::new(focus_row, 0)..Point::new(focus_row, 0),
+                        max_visible_rows,
+                    )
+                };
+                multi_buffer.set_excerpts_for_buffer(buffer, [range], context_lines, cx);
             });
 
             editor.clear_row_highlights::<SearchMatchLineHighlight>();
@@ -300,6 +329,11 @@ impl EditorPreview {
         });
         self.refresh_single_row_highlight(cx);
         self.scroll_to_focus_match(window, cx);
+        if self.scrollable {
+            cx.on_next_frame(window, |preview, window, cx| {
+                preview.scroll_to_focus_match(window, cx);
+            });
+        }
     }
 
     fn refresh_single_row_highlight(&self, cx: &mut Context<Self>) {
@@ -369,7 +403,9 @@ impl EditorPreview {
 
             editor.scroll_manager.set_forbid_vertical_scroll(false);
             editor.set_scroll_position(gpui::Point::new(centered_x, centered_y), window, cx);
-            editor.scroll_manager.set_forbid_vertical_scroll(true);
+            editor
+                .scroll_manager
+                .set_forbid_vertical_scroll(!self.scrollable);
         })
     }
 
@@ -430,13 +466,15 @@ impl EditorPreview {
             .relative()
             .size_full()
             .child(self.preview_editor.clone())
-            .child(
-                div()
-                    .id("picker-preview-editor")
-                    .absolute()
-                    .inset_0()
-                    .occlude(),
-            )
+            .when(!self.scrollable, |this| {
+                this.child(
+                    div()
+                        .id("picker-preview-editor")
+                        .absolute()
+                        .inset_0()
+                        .occlude(),
+                )
+            })
     }
 }
 
@@ -464,7 +502,8 @@ mod tests {
         let project = Project::test(app_state.fs.clone(), [], cx).await;
         let buffer = cx.new(|cx| Buffer::local("header\n", cx));
         let cx = cx.add_empty_window();
-        let preview = cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, window, cx)));
+        let preview =
+            cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, false, window, cx)));
         (preview, buffer, cx)
     }
 
