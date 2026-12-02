@@ -3,6 +3,7 @@ pub mod diff_buffer_list;
 pub mod git_traversal;
 pub mod job_debug_queue;
 pub mod pending_op;
+mod svn;
 
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
@@ -108,6 +109,7 @@ pub struct GitStore {
     project: Option<WeakEntity<Project>>,
     buffer_store: Entity<BufferStore>,
     worktree_store: Entity<WorktreeStore>,
+    svn: svn::SvnStore,
     repositories: HashMap<RepositoryId, Entity<Repository>>,
     parked_repositories: Vec<ParkedRepository>,
     diff_base: GitDiffBaseSetting,
@@ -1034,6 +1036,8 @@ pub enum GitStoreEvent {
     ConflictsUpdated,
     GlobalConfigurationUpdated,
     DiffBaseChanged(Option<RepositoryId>),
+    SvnStatusesChanged,
+    SvnWorkingCopyAdded(WorktreeId),
 }
 
 impl EventEmitter<RepositoryEvent> for Repository {}
@@ -1191,6 +1195,7 @@ impl GitStore {
             project: None,
             buffer_store,
             worktree_store,
+            svn: svn::SvnStore::default(),
             repositories: HashMap::default(),
             parked_repositories: Vec::new(),
             diff_base: diff_base_setting,
@@ -1954,13 +1959,21 @@ impl GitStore {
         cx.background_spawn(async move { task.await.map_err(|e| anyhow!("{e}")) })
     }
 
-    /// Opens the diff that editors display in the gutter: the uncommitted diff
-    /// when the diff base is HEAD, otherwise a diff against the base blob.
+    /// Opens the diff that editors display in the gutter, using the configured
+    /// Git base or the file's SVN BASE revision.
     pub fn open_display_diff(
         &mut self,
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<BufferDiff>>> {
+        if self
+            .repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
+            .is_none()
+            && let Some(diff) = self.svn.open_diff(&buffer, cx)
+        {
+            return Task::ready(Ok(diff));
+        }
+
         let mut branch_base = None;
         if self.diff_base == GitDiffBaseSetting::DefaultBranch
             && let Some((repo, repo_path)) =
@@ -1987,6 +2000,10 @@ impl GitStore {
             Some((repo, oid)) => self.open_diff_since(oid, buffer, repo, cx),
             None => self.open_uncommitted_diff(buffer, cx),
         }
+    }
+
+    pub fn svn_summary(&self, worktree_id: WorktreeId, path: &RelPath) -> GitSummary {
+        self.svn.summary(worktree_id, path)
     }
 
     #[ztracing::instrument(skip_all)]
@@ -2557,12 +2574,21 @@ impl GitStore {
         };
 
         match event {
+            WorktreeStoreEvent::WorktreeAdded(worktree) => {
+                self.svn.track(worktree, fs, cx);
+            }
             WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, updated_entries) => {
                 if let Some(worktree) = self
                     .worktree_store
                     .read(cx)
                     .worktree_for_id(*worktree_id, cx)
                 {
+                    if updated_entries
+                        .iter()
+                        .any(|(_, _, change)| !matches!(change, PathChange::Loaded))
+                    {
+                        self.svn.track(&worktree, fs, cx);
+                    }
                     let paths_by_git_repo =
                         self.process_updated_entries(&worktree, updated_entries, cx);
                     let downstream = downstream
@@ -2598,6 +2624,7 @@ impl GitStore {
                 self.local_worktree_git_repos_changed(worktree, changed_repos, cx);
             }
             WorktreeStoreEvent::WorktreeRemoved(_entity_id, worktree_id) => {
+                self.svn.remove_worktree(*worktree_id, cx);
                 self.parked_repositories
                     .retain(|parked| parked.worktree_id != *worktree_id);
                 let repos_without_worktree: Vec<RepositoryId> = self
@@ -3173,6 +3200,7 @@ impl GitStore {
                 }
             }
             BufferStoreEvent::BufferDropped(buffer_id) => {
+                self.svn.remove_buffer(*buffer_id);
                 self.diffs.remove(buffer_id);
                 self.buffer_ids_by_index_text_buffer_id
                     .retain(|_, main_buffer_id| main_buffer_id != buffer_id);
@@ -3181,6 +3209,7 @@ impl GitStore {
                 }
             }
             BufferStoreEvent::BufferChangedFilePath { buffer, .. } => {
+                self.svn.file_changed(buffer, cx);
                 self.activate_parked_repositories_for_buffer(buffer, cx);
                 // Whenever a buffer's file path changes, it's possible that the
                 // new path is actually a path that is being tracked by a git
@@ -3234,6 +3263,7 @@ impl GitStore {
     ) -> impl Future<Output = ()> + use<> {
         let mut futures = Vec::new();
         for buffer in buffers {
+            self.svn.recalculate(&buffer, cx);
             if let Some(diff_state) = self.diffs.get_mut(&buffer.read(cx).remote_id()) {
                 let buffer = buffer.read(cx).text_snapshot();
                 diff_state.update(cx, |diff_state, cx| {

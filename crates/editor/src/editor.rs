@@ -2294,6 +2294,16 @@ impl Editor {
                         GitStoreEvent::RepositoryAdded | GitStoreEvent::DiffBaseChanged(None) => {
                             this.buffer.read(cx).all_buffers()
                         }
+                        GitStoreEvent::SvnWorkingCopyAdded(worktree_id) => this
+                            .buffer
+                            .read(cx)
+                            .all_buffers()
+                            .into_iter()
+                            .filter(|buffer| {
+                                project::File::from_dyn(buffer.read(cx).file())
+                                    .is_some_and(|file| file.worktree_id(cx) == *worktree_id)
+                            })
+                            .collect(),
                         GitStoreEvent::DiffBaseChanged(Some(repo_id)) => this
                             .buffer
                             .read(cx)
@@ -2315,7 +2325,11 @@ impl Editor {
                         return;
                     }
                     let task = this.update_uncommitted_diff_for_buffer(&project, buffers, cx);
-                    if matches!(event, GitStoreEvent::DiffBaseChanged(Some(_))) {
+                    if matches!(
+                        event,
+                        GitStoreEvent::DiffBaseChanged(Some(_))
+                            | GitStoreEvent::SvnWorkingCopyAdded(_)
+                    ) {
                         task.detach();
                     } else {
                         this.load_diff_task = Some(task.shared());
@@ -10284,6 +10298,13 @@ impl Editor {
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
                 if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
+                    if self.diff_hunk_renderer.is_none()
+                        && self.buffer.read(cx).diff_for(*buffer_id).is_none()
+                        && let Some(project) = self.project.clone()
+                    {
+                        self.update_uncommitted_diff_for_buffer(&project, [buffer], cx)
+                            .detach();
+                    }
                 }
 
                 cx.emit(EditorEvent::TitleChanged);

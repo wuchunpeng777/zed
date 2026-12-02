@@ -735,6 +735,7 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
+                    GitStoreEvent::SvnStatusesChanged => cx.notify(),
                     _ => {}
                 },
             )
@@ -5657,7 +5658,15 @@ impl ProjectPanel {
                     .get_or_init(|| visible.entries.iter().map(|e| e.path.clone()).collect());
                 for entry in visible.entries[entry_range].iter() {
                     let status = git_status_setting
-                        .then_some(entry.git_summary)
+                        .then(|| {
+                            entry.git_summary
+                                + self
+                                    .project
+                                    .read(cx)
+                                    .git_store()
+                                    .read(cx)
+                                    .svn_summary(visible.worktree_id, &entry.path)
+                        })
                         .unwrap_or_default();
 
                     let mut details = self.details_for_entry(
@@ -7471,6 +7480,16 @@ impl ProjectPanel {
                     .get(&entry.id)
                     .copied()
                     .unwrap_or_default();
+                let git_status = git_status
+                    + if git_status_enabled {
+                        self.project
+                            .read(cx)
+                            .git_store()
+                            .read(cx)
+                            .svn_summary(worktree_id, &entry.path)
+                    } else {
+                        GitSummary::default()
+                    };
                 let sticky_details = Some(StickyDetails {
                     sticky_index: index,
                 });
