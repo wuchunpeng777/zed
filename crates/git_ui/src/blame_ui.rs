@@ -16,9 +16,10 @@ use git::{
     repository::{CommitSummary, RepoPath},
 };
 use gpui::{
-    ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, ScrollHandle, Subscription, TextStyle,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
+    AnyView, ClipboardItem, Entity, Hsla, MouseButton, Pixels, Rems, ScrollHandle, Subscription,
+    Task, TextStyle, TextStyleRefinement, UnderlineStyle, WeakEntity, prelude::*,
 };
+use language::BufferId;
 use markdown::{Markdown, MarkdownElement};
 use project::{
     git_store::Repository,
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{ContextMenu, CopyButton, Divider, prelude::*, tooltip_container};
-use util::paths::PathStyle;
+use util::{ResultExt as _, paths::PathStyle};
 use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 const GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED: usize = 20;
@@ -55,33 +56,102 @@ fn format_blame_text(blame_entry: &BlameEntry, style: settings::GitDateStyle, cx
     }
 }
 
+fn svn_blame_timestamp(
+    blame_entry: &BlameEntry,
+    style: settings::GitDateStyle,
+    cx: &App,
+) -> Option<String> {
+    let timestamp = OffsetDateTime::from_unix_timestamp(blame_entry.author_time?).ok()?;
+    Some(crate::git_timestamp::format_git_date(timestamp, style, cx))
+}
+
+fn format_svn_blame_text(
+    blame_entry: &BlameEntry,
+    revision: u64,
+    style: settings::GitDateStyle,
+    cx: &App,
+) -> String {
+    let author = blame_entry.author.as_deref().unwrap_or("<no name>");
+    let mut text = format!("r{revision} · {author}");
+    if let Some(timestamp) = svn_blame_timestamp(blame_entry, style, cx) {
+        text.push_str(", ");
+        text.push_str(&timestamp);
+    }
+    text
+}
+
+fn render_inline_blame_text(style: &TextStyle, text: String, cx: &App) -> AnyElement {
+    h_flex()
+        .id("inline-blame")
+        .w_full()
+        .font(style.font())
+        .text_color(cx.theme().status().hint)
+        .line_height(style.line_height)
+        .child(Icon::new(IconName::FileGit).color(Color::Hint))
+        .child(text)
+        .gap_2()
+        .into_any()
+}
+
 #[derive(Default)]
 pub struct GitBlameStatus {
-    text: Option<(SharedString, SharedString)>,
+    display: Option<BlameStatusDisplay>,
     active_editor: Option<Entity<Editor>>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BlameStatusDisplay {
+    text: SharedString,
+    tooltip: BlameStatusTooltip,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum BlameStatusTooltip {
+    Git(SharedString),
+    Svn {
+        blame: WeakEntity<GitBlame>,
+        buffer: BufferId,
+        revision: u64,
+        entry: BlameEntry,
+    },
 }
 
 impl GitBlameStatus {
     fn update(&mut self, editor: Entity<Editor>, _window: &mut Window, cx: &mut Context<Self>) {
         let inline_blame = ProjectSettings::get_global(cx).git.inline_blame;
-        let text =
-            if inline_blame.enabled && inline_blame.location == InlineBlameLocation::StatusBar {
-                editor
-                    .update(cx, |editor, cx| editor.active_git_blame_entry(cx))
-                    .map(|blame_entry| {
-                        (
-                            format_blame_text(&blame_entry, inline_blame.date_style, cx).into(),
-                            format_blame_text(&blame_entry, settings::GitDateStyle::Absolute, cx)
-                                .into(),
-                        )
+        let display = if inline_blame.enabled
+            && inline_blame.location == InlineBlameLocation::StatusBar
+        {
+            editor.update(cx, |editor, cx| {
+                let blame = editor.blame()?;
+                let (buffer, entry) = editor.active_blame_entry(cx)?;
+                if let Some(revision) = blame.read(cx).svn_revision(buffer, &entry) {
+                    Some(BlameStatusDisplay {
+                        text: format_svn_blame_text(&entry, revision, inline_blame.date_style, cx)
+                            .into(),
+                        tooltip: BlameStatusTooltip::Svn {
+                            blame: blame.downgrade(),
+                            buffer,
+                            revision,
+                            entry,
+                        },
                     })
-            } else {
-                None
-            };
+                } else {
+                    Some(BlameStatusDisplay {
+                        text: format_blame_text(&entry, inline_blame.date_style, cx).into(),
+                        tooltip: BlameStatusTooltip::Git(
+                            format_blame_text(&entry, settings::GitDateStyle::Absolute, cx).into(),
+                        ),
+                    })
+                }
+            })
+        } else {
+            None
+        };
 
-        if text != self.text {
-            self.text = text;
+        if display != self.display {
+            self.display = display;
             cx.notify();
         }
     }
@@ -94,15 +164,16 @@ impl Render for GitBlameStatus {
             return div();
         }
 
-        div().when_some(self.text.clone(), |el, (text, tooltip)| {
-            el.child(
-                Button::new("git-blame-status", text)
-                    .label_size(LabelSize::Small)
-                    .start_icon(
-                        Icon::new(IconName::FileGit)
-                            .size(IconSize::Small)
-                            .color(Color::Hint),
-                    )
+        div().when_some(self.display.clone(), |el, display| {
+            let button = Button::new("git-blame-status", display.text)
+                .label_size(LabelSize::Small)
+                .start_icon(
+                    Icon::new(IconName::FileGit)
+                        .size(IconSize::Small)
+                        .color(Color::Hint),
+                );
+            el.child(match display.tooltip {
+                BlameStatusTooltip::Git(tooltip) => button
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(editor) = this.active_editor.clone() {
                             let focus_handle = gpui::Focusable::focus_handle(editor.read(cx), cx);
@@ -113,8 +184,21 @@ impl Render for GitBlameStatus {
                             );
                         }
                     }))
-                    .tooltip(ui::Tooltip::text(tooltip)),
-            )
+                    .tooltip(ui::Tooltip::text(tooltip))
+                    .into_any_element(),
+                BlameStatusTooltip::Svn {
+                    entry,
+                    revision,
+                    blame,
+                    buffer,
+                } => div()
+                    .id("svn-blame-status-tooltip")
+                    .hoverable_tooltip(move |_, cx| {
+                        SvnBlameTooltip::for_buffer(entry.clone(), revision, &blame, buffer, cx)
+                    })
+                    .child(button)
+                    .into_any_element(),
+            })
         })
     }
 }
@@ -131,7 +215,7 @@ impl workspace::StatusItemView for GitBlameStatus {
             self._subscriptions = vec![cx.observe_in(&editor, window, Self::update)];
             self.update(editor, window, cx);
         } else {
-            self.text = None;
+            self.display = None;
             self.active_editor = None;
             self._subscriptions.clear();
             cx.notify();
@@ -318,17 +402,92 @@ impl BlameRenderer for GitBlameRenderer {
             cx,
         );
 
+        Some(render_inline_blame_text(style, text, cx))
+    }
+
+    fn render_svn_blame_entry(
+        &self,
+        style: &TextStyle,
+        blame_entry: BlameEntry,
+        revision: u64,
+        blame: WeakEntity<GitBlame>,
+        buffer: BufferId,
+        editor: Entity<Editor>,
+        row: usize,
+        revision_color: Hsla,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let settings = ProjectSettings::get_global(cx);
+        let timestamp = svn_blame_timestamp(&blame_entry, settings.git.blame.date_style, cx);
+        let revision_text = SharedString::from(format!("r{revision}"));
+        let author = blame_entry.author.as_deref().unwrap_or("<no name>");
+        let name = util::truncate_and_trailoff(author, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
+        let avatar = settings.git.blame.show_avatar.then(|| {
+            CommitAvatar::new(&revision_text, None, None)
+                .size(GIT_BLAME_AVATAR_SIZE)
+                .render(window, cx)
+        });
+
         Some(
-            h_flex()
-                .id("inline-blame")
-                .w_full()
-                .font(style.font())
-                .text_color(cx.theme().status().hint)
-                .line_height(style.line_height)
-                .child(Icon::new(IconName::FileGit).color(Color::Hint))
-                .child(text)
-                .gap_2()
+            div()
+                .mr_2()
+                .child(
+                    h_flex()
+                        .id(("blame", row))
+                        .w_full()
+                        .gap_2()
+                        .justify_between()
+                        .font(style.font())
+                        .line_height(style.line_height)
+                        .text_color(cx.theme().status().hint)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().text_color(revision_color).child(revision_text))
+                                .children(avatar)
+                                .child(name),
+                        )
+                        .children(timestamp)
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .when(!editor.read(cx).has_mouse_context_menu(), |this| {
+                            this.hoverable_tooltip(move |_, cx| {
+                                SvnBlameTooltip::for_buffer(
+                                    blame_entry.clone(),
+                                    revision,
+                                    &blame,
+                                    buffer,
+                                    cx,
+                                )
+                            })
+                        }),
+                )
                 .into_any(),
+        )
+    }
+
+    fn render_svn_inline_blame_entry(
+        &self,
+        style: &TextStyle,
+        blame_entry: BlameEntry,
+        revision: u64,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let date_style = ProjectSettings::get_global(cx).git.inline_blame.date_style;
+        let text = format_svn_blame_text(&blame_entry, revision, date_style, cx);
+        Some(render_inline_blame_text(style, text, cx))
+    }
+
+    fn svn_blame_tooltip(
+        &self,
+        blame_entry: BlameEntry,
+        revision: u64,
+        details: Task<anyhow::Result<Option<String>>>,
+        cx: &mut App,
+    ) -> Option<AnyView> {
+        Some(
+            cx.new(|cx| SvnBlameTooltip::new(blame_entry, revision, details, cx))
+                .into(),
         )
     }
 
@@ -579,6 +738,157 @@ impl BlameRenderer for GitBlameRenderer {
         cx: &mut App,
     ) {
         open_buffer_blame_at_revision(repository, workspace, path, revision, window, cx);
+    }
+}
+
+struct SvnBlameTooltip {
+    entry: BlameEntry,
+    revision: u64,
+    message: SvnBlameMessage,
+    scroll_handle: ScrollHandle,
+    _load_message: Task<()>,
+}
+
+enum SvnBlameMessage {
+    Loading,
+    Loaded(Entity<Markdown>),
+    Empty,
+    Unavailable,
+}
+
+impl SvnBlameTooltip {
+    fn for_buffer(
+        entry: BlameEntry,
+        revision: u64,
+        blame: &WeakEntity<GitBlame>,
+        buffer: BufferId,
+        cx: &mut App,
+    ) -> AnyView {
+        let details = blame.upgrade().map_or_else(
+            || Task::ready(Ok(None)),
+            |blame| blame.read(cx).svn_revision_details(buffer, revision, cx),
+        );
+        cx.new(|cx| Self::new(entry, revision, details, cx)).into()
+    }
+
+    fn new(
+        entry: BlameEntry,
+        revision: u64,
+        details: Task<anyhow::Result<Option<String>>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let load_message = cx.spawn(async move |this, cx| {
+            let result = details.await;
+            this.update(cx, |this, cx| {
+                this.message = match result {
+                    Ok(Some(message)) if !message.trim().is_empty() => {
+                        SvnBlameMessage::Loaded(cx.new(|cx| Markdown::new_text(message.into(), cx)))
+                    }
+                    Ok(_) => SvnBlameMessage::Empty,
+                    Err(error) => {
+                        log::warn!(
+                            "Could not load the SVN revision r{revision} message: {error:#}"
+                        );
+                        SvnBlameMessage::Unavailable
+                    }
+                };
+                cx.notify();
+            })
+            .log_err();
+        });
+
+        Self {
+            entry,
+            revision,
+            message: SvnBlameMessage::Loading,
+            scroll_handle: ScrollHandle::new(),
+            _load_message: load_message,
+        }
+    }
+}
+
+impl Render for SvnBlameTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let author = self
+            .entry
+            .author
+            .as_deref()
+            .unwrap_or("<no name>")
+            .to_owned();
+        let revision = format!("r{}", self.revision);
+        let timestamp = self
+            .entry
+            .author_time
+            .and_then(|timestamp| OffsetDateTime::from_unix_timestamp(timestamp).ok())
+            .map(|timestamp| {
+                crate::git_timestamp::format_git_timestamp(
+                    timestamp,
+                    time_format::TimestampFormat::MediumAbsolute,
+                    cx,
+                )
+            });
+        let message = match &self.message {
+            SvnBlameMessage::Loading => "Loading revision message…".into_any_element(),
+            SvnBlameMessage::Loaded(markdown) => {
+                MarkdownElement::new(markdown.clone(), hover_markdown_style(window, cx))
+                    .scroll_handle(self.scroll_handle.clone())
+                    .into_any_element()
+            }
+            SvnBlameMessage::Empty => "<no revision message>".into_any_element(),
+            SvnBlameMessage::Unavailable => "Revision message unavailable".into_any_element(),
+        };
+        let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
+        let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
+        let tooltip_width = rems(30.).to_pixels(window.rem_size()).min(
+            (window.viewport_size().width - rems(2.).to_pixels(window.rem_size()))
+                .max(Pixels::ZERO),
+        );
+
+        let scroll_handle = self.scroll_handle.clone();
+        tooltip_container(cx, move |this, cx| {
+            let theme = cx.theme().colors();
+            this.occlude()
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    v_flex()
+                        .w(tooltip_width)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .pb_1()
+                                .border_b_1()
+                                .border_color(theme.border_variant)
+                                .child(author),
+                        )
+                        .child(
+                            div()
+                                .id("svn-blame-revision-message")
+                                .track_scroll(&scroll_handle)
+                                .py_1p5()
+                                .max_h(message_max_height)
+                                .overflow_y_scroll()
+                                .child(message),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .pt_1()
+                                .gap_1()
+                                .flex_wrap()
+                                .border_t_1()
+                                .border_color(theme.border_variant)
+                                .text_color(theme.text_muted)
+                                .child(div().children(timestamp))
+                                .child(
+                                    h_flex().gap_1().child(revision.clone()).child(
+                                        CopyButton::new("copy-svn-blame-revision", revision)
+                                            .tooltip_label("Copy revision"),
+                                    ),
+                                ),
+                        ),
+                )
+        })
     }
 }
 

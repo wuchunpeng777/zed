@@ -5,7 +5,7 @@ use agent_settings::AgentSettings;
 use editor::actions::{
     AddSelectionAbove, AddSelectionBelow, CodeActionSource, DuplicateLineDown, GoToDiagnostic,
     GoToHunk, GoToPreviousDiagnostic, GoToPreviousHunk, MoveLineDown, MoveLineUp, SelectAll,
-    SelectLargerSyntaxNode, SelectNext, SelectSmallerSyntaxNode, ToggleCodeActions,
+    SelectLargerSyntaxNode, SelectNext, SelectSmallerSyntaxNode, SvnBlame, ToggleCodeActions,
     ToggleDiagnostics, ToggleGoToLine, ToggleInlineDiagnostics,
 };
 use editor::code_context_menus::{CodeContextMenu, ContextMenuOrigin};
@@ -128,7 +128,9 @@ impl Render for QuickActionBar {
         let supports_inline_diagnostics = editor_value.inline_diagnostics_enabled();
         let inline_diagnostics_enabled = editor_value.show_inline_diagnostics();
         let git_blame_inline_enabled = editor_value.git_blame_inline_enabled();
+        let (can_blame_git, can_blame_svn) = editor_value.blame_gutter_actions(cx);
         let show_git_blame_gutter = editor_value.show_git_blame_gutter();
+        let show_svn_blame_gutter = editor_value.show_svn_blame_gutter();
         let auto_signature_help_enabled = editor_value.auto_signature_help_enabled(cx);
         let show_line_numbers = editor_value.line_numbers_enabled(cx);
         let has_edit_prediction_provider = editor_value.edit_prediction_provider().is_some();
@@ -602,7 +604,11 @@ impl Render for QuickActionBar {
                             menu = menu.separator();
 
                             menu = menu.toggleable_entry(
-                                "Inline Git Blame",
+                                if can_blame_svn && !can_blame_git {
+                                    "Inline SVN Blame"
+                                } else {
+                                    "Inline Git Blame"
+                                },
                                 git_blame_inline_enabled,
                                 IconPosition::Start,
                                 Some(editor::actions::ToggleGitBlameInline.boxed_clone()),
@@ -622,26 +628,46 @@ impl Render for QuickActionBar {
                                 },
                             );
 
-                            menu = menu.toggleable_entry(
-                                "Column Git Blame",
-                                show_git_blame_gutter,
-                                IconPosition::Start,
-                                Some(git::Blame.boxed_clone()),
-                                {
-                                    let editor = editor.clone();
-                                    move |window, cx| {
-                                        editor
-                                            .update(cx, |editor, cx| {
-                                                editor.toggle_git_blame(
-                                                    &git::Blame,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                            .ok();
-                                    }
-                                },
-                            );
+                            if can_blame_git {
+                                menu = menu.toggleable_entry(
+                                    "Column Git Blame",
+                                    show_git_blame_gutter,
+                                    IconPosition::Start,
+                                    Some(git::Blame.boxed_clone()),
+                                    {
+                                        let editor = editor.clone();
+                                        move |window, cx| {
+                                            editor
+                                                .update(cx, |editor, cx| {
+                                                    editor.toggle_git_blame(
+                                                        &git::Blame,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .ok();
+                                        }
+                                    },
+                                );
+                            }
+                            if can_blame_svn {
+                                menu = menu.toggleable_entry(
+                                    "Column SVN Blame",
+                                    show_svn_blame_gutter,
+                                    IconPosition::Start,
+                                    Some(SvnBlame.boxed_clone()),
+                                    {
+                                        let editor = editor.clone();
+                                        move |window, cx| {
+                                            editor
+                                                .update(cx, |editor, cx| {
+                                                    editor.toggle_svn_blame(&SvnBlame, window, cx)
+                                                })
+                                                .ok();
+                                        }
+                                    },
+                                );
+                            }
 
                             if let Some(fs) = fs.clone() {
                                 menu = menu.toggleable_entry(

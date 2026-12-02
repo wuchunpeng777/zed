@@ -1,6 +1,7 @@
 use crate::Editor;
 use anyhow::{Context as _, Result};
 use collections::HashMap;
+use futures::FutureExt as _;
 
 use git::{
     GitHostingProviderRegistry, Oid,
@@ -9,16 +10,16 @@ use git::{
     repository::RepoPath,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Hsla, Pixels, ScrollHandle, SharedString,
-    Subscription, Task, TextStyle, WeakEntity, Window,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, Hsla, Pixels, ScrollHandle,
+    SharedString, Subscription, Task, TextStyle, WeakEntity, Window,
 };
 use itertools::Itertools;
 use language::{Bias, Buffer, BufferSnapshot, Edit};
 use markdown::Markdown;
 use multi_buffer::{MultiBuffer, RowInfo};
 use project::{
-    Project, ProjectItem as _,
-    git_store::{GitStoreEvent, Repository},
+    Project, ProjectItem as _, ProjectPath,
+    git_store::{GitStoreEvent, Repository, SvnBlame},
 };
 use smallvec::SmallVec;
 use std::{sync::Arc, time::Duration};
@@ -71,6 +72,22 @@ struct GitBlameBuffer {
     buffer_edits: text::Subscription<usize>,
     commit_details: HashMap<Oid, ParsedCommitMessage>,
     commit_tag_names: HashMap<Oid, Vec<SharedString>>,
+    svn_revisions: Option<HashMap<Oid, u64>>,
+}
+
+impl GitBlameBuffer {
+    fn visible_in_gutter(&self, show_git: bool, show_svn: bool) -> bool {
+        if self.svn_revisions.is_some() {
+            show_svn
+        } else {
+            show_git
+        }
+    }
+}
+
+enum WorkingCopyBlame {
+    Git(Blame),
+    Svn(Arc<SvnBlame>),
 }
 
 /// Determines where the blame data comes from and whether it is kept up to date.
@@ -140,6 +157,42 @@ pub trait BlameRenderer {
         _: BlameEntry,
         _: &mut App,
     ) -> Option<AnyElement>;
+
+    fn render_svn_blame_entry(
+        &self,
+        _: &TextStyle,
+        _: BlameEntry,
+        _: u64,
+        _: WeakEntity<GitBlame>,
+        _: BufferId,
+        _: Entity<Editor>,
+        _: usize,
+        _: Hsla,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<AnyElement> {
+        None
+    }
+
+    fn render_svn_inline_blame_entry(
+        &self,
+        style: &TextStyle,
+        entry: BlameEntry,
+        _: u64,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        self.render_inline_blame_entry(style, entry, cx)
+    }
+
+    fn svn_blame_tooltip(
+        &self,
+        _: BlameEntry,
+        _: u64,
+        _: Task<Result<Option<String>>>,
+        _: &mut App,
+    ) -> Option<AnyView> {
+        None
+    }
 
     fn render_blame_entry_popover(
         &self,
@@ -254,6 +307,23 @@ impl GitBlame {
                 }
                 multi_buffer::Event::BufferRangesUpdated { .. }
                 | multi_buffer::Event::BuffersEdited { .. } => git_blame.regenerate_on_edit(cx),
+                multi_buffer::Event::FileHandleChanged(buffer_id) => {
+                    let path = multi_buffer
+                        .read(cx)
+                        .buffer(*buffer_id)
+                        .and_then(|buffer| buffer.read(cx).project_path(cx));
+                    if git_blame.buffers.get(buffer_id).is_none_or(|buffer| {
+                        buffer
+                            .buffer_snapshot
+                            .file()
+                            .map(|file| ProjectPath::from_file(file.as_ref(), cx))
+                            != path
+                    }) {
+                        git_blame.buffers.remove(buffer_id);
+                        git_blame.generate(cx);
+                        cx.notify();
+                    }
+                }
                 _ => {}
             },
         );
@@ -289,6 +359,19 @@ impl GitBlame {
                 | GitStoreEvent::RepositoryRemoved(_) => {
                     log::debug!("Status of git repositories updated. Regenerating blame data...",);
                     this.generate(cx);
+                }
+                GitStoreEvent::SvnWorkingCopyAdded(worktree_id)
+                | GitStoreEvent::SvnBlameChanged(worktree_id) => {
+                    if let Some(multi_buffer) = this.multi_buffer.upgrade()
+                        && multi_buffer.read(cx).all_buffers().iter().any(|buffer| {
+                            buffer
+                                .read(cx)
+                                .project_path(cx)
+                                .is_some_and(|path| path.worktree_id == *worktree_id)
+                        })
+                    {
+                        this.generate(cx);
+                    }
                 }
                 _ => {}
             });
@@ -343,6 +426,7 @@ impl GitBlame {
                     buffer_edits,
                     commit_details,
                     commit_tag_names,
+                    svn_revisions: None,
                 },
             );
         }
@@ -381,6 +465,13 @@ impl GitBlame {
         if let GitBlameKind::Static { repository, .. } = &self.kind {
             return Some(repository.clone());
         }
+        if self
+            .buffers
+            .get(&id)
+            .is_some_and(|buffer| buffer.svn_revisions.is_some())
+        {
+            return None;
+        }
         self.project
             .read(cx)
             .git_store()
@@ -389,8 +480,47 @@ impl GitBlame {
             .map(|(repo, _)| repo)
     }
 
+    pub fn svn_revision(&self, buffer: BufferId, entry: &BlameEntry) -> Option<u64> {
+        self.buffers
+            .get(&buffer)?
+            .svn_revisions
+            .as_ref()?
+            .get(&entry.sha)
+            .copied()
+    }
+
+    pub fn max_revision_length(&self) -> usize {
+        self.buffers
+            .values()
+            .filter_map(|buffer| buffer.svn_revisions.as_ref())
+            .flat_map(|revisions| revisions.values())
+            .map(|revision| revision.checked_ilog10().unwrap_or(0) as usize + 2)
+            .max()
+            .unwrap_or_default()
+            .max(git::SHORT_SHA_LENGTH)
+    }
+
+    pub fn svn_revision_details(
+        &self,
+        buffer: BufferId,
+        revision: u64,
+        cx: &App,
+    ) -> Task<Result<Option<String>>> {
+        self.project
+            .read(cx)
+            .git_store()
+            .read(cx)
+            .svn_blame_revision_details(buffer, revision, cx)
+    }
+
     pub fn has_generated_entries(&self) -> bool {
         !self.buffers.is_empty()
+    }
+
+    pub(super) fn has_gutter_entries(&self, show_git: bool, show_svn: bool) -> bool {
+        self.buffers
+            .values()
+            .any(|buffer| buffer.visible_in_gutter(show_git, show_svn))
     }
 
     pub fn details_for_entry(
@@ -433,11 +563,20 @@ impl GitBlame {
         })
     }
 
-    pub fn max_author_length(&mut self, cx: &mut App) -> usize {
+    pub(crate) fn max_gutter_author_length(
+        &mut self,
+        show_git: bool,
+        show_svn: bool,
+        cx: &mut App,
+    ) -> usize {
         let mut max_author_length = 0;
         self.sync_all(cx);
 
-        for buffer in self.buffers.values() {
+        for buffer in self
+            .buffers
+            .values()
+            .filter(|buffer| buffer.visible_in_gutter(show_git, show_svn))
+        {
             for entry in buffer.entries.iter() {
                 let author_len = entry
                     .blame
@@ -664,17 +803,30 @@ impl GitBlame {
                                 .as_ref()
                                 .and_then(|(repo, _)| repo.read(cx).default_remote_url());
 
-                            let blame_buffer = if repository.is_some() {
-                                project.update(cx, |project, cx| {
-                                    project.blame_buffer(&buffer, None, cx)
-                                })
+                            let blame = if repository.is_some() {
+                                project
+                                    .update(cx, |project, cx| {
+                                        project.blame_buffer(&buffer, None, cx)
+                                    })
+                                    .map(|result| {
+                                        result.map(|blame| blame.map(WorkingCopyBlame::Git))
+                                    })
+                                    .left_future()
                             } else {
-                                Task::ready(Ok(None))
+                                project
+                                    .read(cx)
+                                    .git_store()
+                                    .clone()
+                                    .update(cx, |git_store, cx| {
+                                        git_store.svn_blame_buffer(&buffer, cx)
+                                    })
+                                    .map(|result| {
+                                        result.map(|blame| blame.map(WorkingCopyBlame::Svn))
+                                    })
+                                    .right_future()
                             };
 
-                            Ok(async move {
-                                (id, snapshot, buffer_edits, blame_buffer.await, remote_url)
-                            })
+                            Ok(async move { (id, snapshot, buffer_edits, blame.await, remote_url) })
                         })
                         .collect::<Result<Vec<_>>>()
                 })?;
@@ -687,42 +839,55 @@ impl GitBlame {
                             let mut res = vec![];
                             let mut errors = vec![];
                             for (id, snapshot, buffer_edits, blame, remote_url) in blame {
-                                match blame {
-                                    Ok(Some(Blame {
-                                        entries,
-                                        messages,
-                                        tag_names,
-                                    })) => {
-                                        let entries = build_blame_entry_sum_tree(
+                                let (entries, commit_details, commit_tag_names, svn_revisions) =
+                                    match blame {
+                                        Ok(Some(WorkingCopyBlame::Git(Blame {
                                             entries,
-                                            snapshot.max_point().row,
-                                        );
-                                        let (commit_details, commit_tag_names) =
-                                            parse_commit_details(
-                                                messages,
-                                                tag_names,
-                                                remote_url.as_deref(),
-                                                &provider_registry,
-                                            );
-                                        res.push((
-                                            id,
-                                            snapshot,
-                                            buffer_edits,
-                                            Some(entries),
-                                            commit_details,
-                                            commit_tag_names,
-                                        ));
-                                    }
-                                    Ok(None) => res.push((
-                                        id,
-                                        snapshot,
+                                            messages,
+                                            tag_names,
+                                        }))) => {
+                                            let (commit_details, commit_tag_names) =
+                                                parse_commit_details(
+                                                    messages,
+                                                    tag_names,
+                                                    remote_url.as_deref(),
+                                                    &provider_registry,
+                                                );
+                                            (entries, commit_details, commit_tag_names, None)
+                                        }
+                                        Ok(Some(WorkingCopyBlame::Svn(blame))) => {
+                                            match map_svn_blame(&blame, &snapshot.text()) {
+                                                Ok((entries, revisions)) => (
+                                                    entries,
+                                                    HashMap::default(),
+                                                    HashMap::default(),
+                                                    Some(revisions),
+                                                ),
+                                                Err(error) => {
+                                                    errors.push(error);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => continue,
+                                        Err(error) => {
+                                            errors.push(error);
+                                            continue;
+                                        }
+                                    };
+                                let entries =
+                                    build_blame_entry_sum_tree(entries, snapshot.max_point().row);
+                                res.push((
+                                    id,
+                                    GitBlameBuffer {
+                                        buffer_snapshot: snapshot,
                                         buffer_edits,
-                                        None,
-                                        Default::default(),
-                                        Default::default(),
-                                    )),
-                                    Err(e) => errors.push(e),
-                                }
+                                        entries,
+                                        commit_details,
+                                        commit_tag_names,
+                                        svn_revisions,
+                                    },
+                                ));
                             }
                             (res, errors)
                         }
@@ -733,24 +898,7 @@ impl GitBlame {
             }
 
             this.update(cx, |this, cx| {
-                this.buffers.clear();
-                for (id, snapshot, buffer_edits, entries, commit_details, commit_tag_names) in
-                    all_results
-                {
-                    let Some(entries) = entries else {
-                        continue;
-                    };
-                    this.buffers.insert(
-                        id,
-                        GitBlameBuffer {
-                            buffer_edits,
-                            buffer_snapshot: snapshot,
-                            entries,
-                            commit_details,
-                            commit_tag_names,
-                        },
-                    );
-                }
+                this.buffers = all_results.into_iter().collect();
                 cx.notify();
                 if !all_errors.is_empty() {
                     this.project.update(cx, |_, cx| {
@@ -761,7 +909,7 @@ impl GitBlame {
                             .collect::<Vec<_>>();
                         let all_errors = all_errors.join(", ");
                         if this.user_triggered {
-                            log::error!("failed to get git blame data: {all_errors}");
+                            log::error!("failed to get blame data: {all_errors}");
                             cx.emit(project::Event::Toast {
                                 notification_id: "git-blame".into(),
                                 message: all_errors,
@@ -770,7 +918,7 @@ impl GitBlame {
                         } else {
                             // If we weren't triggered by a user, we just log errors in the background, instead of sending
                             // notifications.
-                            log::debug!("failed to get git blame data: {all_errors}");
+                            log::debug!("failed to get blame data: {all_errors}");
                         }
                     })
                 }
@@ -793,6 +941,66 @@ impl GitBlame {
 }
 
 const REGENERATE_ON_EDIT_DEBOUNCE_INTERVAL: Duration = Duration::from_secs(2);
+
+fn map_svn_blame(
+    blame: &SvnBlame,
+    buffer_text: &str,
+) -> Result<(Vec<BlameEntry>, HashMap<Oid, u64>)> {
+    let mut entries = Vec::new();
+    let mut revisions = HashMap::default();
+    let mut lines = blame.entries.iter().peekable();
+    let mut base_row = 0;
+    let mut buffer_row = 0;
+    let end_row = blame.entries.last().map_or(0, |line| line.range.end);
+
+    // Only map the unchanged spans between edits. A single SVN blame range
+    // can span several edits, so keep it until all of its lines are mapped.
+    for (base_edit, buffer_edit) in language::line_diff(&blame.base_text, buffer_text)
+        .into_iter()
+        .chain(std::iter::once((end_row..end_row, 0..0)))
+    {
+        while let Some(line) = lines.peek() {
+            if line.range.start >= base_edit.start {
+                break;
+            }
+            let start = line.range.start.max(base_row);
+            let end = line.range.end.min(base_edit.start);
+            if start < end {
+                // The row renderer uses an OID as a key. Keep the SVN revision
+                // alongside it so Git actions and labels never use this key.
+                let mut key = *b"svn revision\0\0\0\0\0\0\0\0";
+                key[12..].copy_from_slice(&line.revision.to_be_bytes());
+                let sha = Oid::from_bytes(&key)?;
+                revisions.insert(sha, line.revision);
+                entries.push(BlameEntry {
+                    sha,
+                    range: buffer_row + (start - base_row)..buffer_row + (end - base_row),
+                    original_line_number: start + 1,
+                    author: line.author.clone(),
+                    author_mail: None,
+                    author_time: line.author_time,
+                    author_tz: None,
+                    committer_name: None,
+                    committer_email: None,
+                    committer_time: None,
+                    committer_tz: None,
+                    summary: None,
+                    previous: None,
+                    filename: String::new(),
+                    boundary: false,
+                });
+            }
+            if line.range.end > base_edit.start {
+                break;
+            }
+            lines.next();
+        }
+        base_row = base_edit.end;
+        buffer_row = buffer_edit.end;
+    }
+
+    Ok((entries, revisions))
+}
 
 fn parse_commit_details(
     messages: HashMap<Oid, String>,
@@ -881,6 +1089,58 @@ mod tests {
     use text::BufferId;
     use unindent::Unindent as _;
     use util::{RandomCharIter, path};
+
+    #[test]
+    fn svn_blame_tracks_only_unchanged_buffer_lines() -> Result<()> {
+        let blame = SvnBlame {
+            base_text: "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\n".into(),
+            entries: vec![
+                project::git_store::SvnBlameLine {
+                    range: 0..4,
+                    revision: 12,
+                    author: Some("alice".into()),
+                    author_time: Some(1_700_000_000),
+                },
+                project::git_store::SvnBlameLine {
+                    range: 4..7,
+                    revision: u64::MAX,
+                    author: Some("bob".into()),
+                    author_time: Some(1_700_000_001),
+                },
+            ],
+        };
+        let (entries, revisions) = map_svn_blame(
+            &blame,
+            "inserted\nalpha\nbeta edited\ngamma\nepsilon\nzeta\neta\n",
+        )?;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (
+                    entry.range.clone(),
+                    entry.original_line_number,
+                    revisions.get(&entry.sha).copied(),
+                    entry.author.as_deref(),
+                    entry.author_time,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (1..2, 1, Some(12), Some("alice"), Some(1_700_000_000)),
+                (3..4, 3, Some(12), Some("alice"), Some(1_700_000_000)),
+                (4..7, 5, Some(u64::MAX), Some("bob"), Some(1_700_000_001)),
+            ],
+        );
+
+        let (entries, _) = map_svn_blame(&blame, &blame.base_text)?;
+        assert_eq!(
+            entries
+                .into_iter()
+                .map(|entry| entry.range)
+                .collect::<Vec<_>>(),
+            vec![0..4, 4..7],
+        );
+        Ok(())
+    }
 
     // macro_rules! assert_blame_rows {
     //     ($blame:expr, $rows:expr, $expected:expr, $cx:expr) => {

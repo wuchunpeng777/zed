@@ -26,6 +26,7 @@ use crate::{
         CurrentLineHighlight, DocumentColorsRenderMode, GitGutterWidth, Minimap, MinimapThumb,
         MinimapThumbBorder, ScrollBeyondLastLine, ScrollbarAxes, ScrollbarDiagnostics, ShowMinimap,
     },
+    git::InlineBlamePopoverState,
     git::blame::{BlameRenderer, GitBlame, GlobalBlameRenderer},
     hover_popover::{
         self, HOVER_POPOVER_GAP, MIN_POPOVER_CHARACTER_WIDTH, MIN_POPOVER_LINE_HEIGHT,
@@ -635,7 +636,13 @@ impl EditorElement {
         register_action(editor, window, Editor::copy_permalink_to_line);
         register_action(editor, window, Editor::open_permalink_to_line);
         register_action(editor, window, Editor::copy_file_location);
-        register_action(editor, window, Editor::toggle_git_blame);
+        let (can_blame_git, can_blame_svn) = editor.read(cx).blame_gutter_actions(cx);
+        if can_blame_git {
+            register_action(editor, window, Editor::toggle_git_blame);
+        }
+        if can_blame_svn {
+            register_action(editor, window, Editor::toggle_svn_blame);
+        }
         register_action(editor, window, Editor::toggle_git_blame_inline);
         if editor.read(cx).blame().is_some() {
             register_action(editor, window, Editor::open_git_blame_commit);
@@ -2283,7 +2290,8 @@ impl EditorElement {
             })
             .flatten()?;
 
-        let mut element = render_inline_blame_entry(entry.clone(), &self.style, cx)?;
+        let mut element =
+            render_inline_blame_entry(entry.clone(), &blame, buffer_id, &self.style, cx)?;
 
         let start_y =
             content_origin.y + line_height * ((display_row.as_f64() - scroll_position.y) as f32);
@@ -2382,19 +2390,32 @@ impl EditorElement {
             .editor
             .read_with(cx, |editor, _| editor.workspace().map(|w| w.downgrade()));
 
-        let maybe_element = workspace.and_then(|workspace| {
-            render_blame_entry_popover(
-                blame_entry,
-                popover_state.scroll_handle,
-                popover_state.commit_message,
-                popover_state.markdown,
-                workspace,
-                &blame,
-                buffer_id,
-                window,
-                cx,
-            )
-        });
+        let maybe_element = match popover_state {
+            InlineBlamePopoverState::Git {
+                scroll_handle,
+                commit_message,
+                markdown,
+            } => workspace.and_then(|workspace| {
+                render_blame_entry_popover(
+                    blame_entry,
+                    scroll_handle,
+                    commit_message,
+                    markdown,
+                    workspace,
+                    &blame,
+                    buffer_id,
+                    window,
+                    cx,
+                )
+            }),
+            InlineBlamePopoverState::Svn {
+                buffer,
+                revision,
+                tooltip,
+            } => (buffer == buffer_id
+                && blame.read(cx).svn_revision(buffer, &blame_entry) == Some(revision))
+            .then(|| tooltip.into_any_element()),
+        };
 
         if let Some(mut element) = maybe_element {
             let size = element.layout_as_root(AvailableSpace::min_size(), window, cx);
@@ -2438,15 +2459,15 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Vec<AnyElement>> {
-        if !self
-            .editor
-            .update(cx, |editor, cx| editor.render_git_blame_gutter(cx))
-        {
+        let editor = self.editor.read(cx);
+        if !editor.render_blame_gutter(cx) {
             return None;
         }
 
-        let blame = self.editor.read(cx).blame.clone()?;
-        let workspace = self.editor.read(cx).workspace()?;
+        let show_git = editor.show_git_blame_gutter();
+        let show_svn = editor.show_svn_blame_gutter();
+        let blame = editor.blame.clone()?;
+        let workspace = editor.workspace()?;
         let blamed_rows: Vec<_> = blame.update(cx, |blame, cx| {
             blame.blame_for_rows(buffer_rows, cx).collect()
         });
@@ -2466,6 +2487,13 @@ impl EditorElement {
             .enumerate()
             .flat_map(|(ix, blame_entry)| {
                 let (buffer_id, blame_entry) = blame_entry?;
+                let is_svn = blame
+                    .read(cx)
+                    .svn_revision(buffer_id, &blame_entry)
+                    .is_some();
+                if !(if is_svn { show_svn } else { show_git }) {
+                    return None;
+                }
                 let mut element = render_blame_entry(
                     ix,
                     &blame,
@@ -7422,11 +7450,17 @@ fn apply_dirty_filename_style(
 
 fn render_inline_blame_entry(
     blame_entry: BlameEntry,
+    blame: &Entity<GitBlame>,
+    buffer: BufferId,
     style: &EditorStyle,
     cx: &mut App,
 ) -> Option<AnyElement> {
     let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
-    renderer.render_inline_blame_entry(&style.text, blame_entry, cx)
+    if let Some(revision) = blame.read(cx).svn_revision(buffer, &blame_entry) {
+        renderer.render_svn_inline_blame_entry(&style.text, blame_entry, revision, cx)
+    } else {
+        renderer.render_inline_blame_entry(&style.text, blame_entry, cx)
+    }
 }
 
 fn render_blame_entry_popover(
@@ -7474,7 +7508,8 @@ fn render_blame_entry(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let index: u32 = blame_entry.sha.into();
+    let svn_revision = blame.read(cx).svn_revision(buffer, &blame_entry);
+    let index = svn_revision.map_or_else(|| u32::from(blame_entry.sha), |revision| revision as u32);
     let mut sha_color = cx.theme().players().color_for_participant(index).cursor;
 
     // If the last color we used is the same as the one we get for this line, but
@@ -7483,9 +7518,28 @@ fn render_blame_entry(
         && sha != blame_entry.sha
         && color == sha_color
     {
-        sha_color = cx.theme().players().color_for_participant(index + 1).cursor;
+        sha_color = cx
+            .theme()
+            .players()
+            .color_for_participant(index.wrapping_add(1))
+            .cursor;
     }
     last_used_color.replace((sha_color, blame_entry.sha));
+
+    if let Some(revision) = svn_revision {
+        return renderer.render_svn_blame_entry(
+            &style.text,
+            blame_entry,
+            revision,
+            blame.downgrade(),
+            buffer,
+            editor,
+            ix,
+            sha_color,
+            window,
+            cx,
+        );
+    }
 
     let blame = blame.read(cx);
     let details = blame.details_for_entry(buffer, &blame_entry);
@@ -9324,14 +9378,20 @@ impl Element for EditorElement {
                                 return None;
                             }
                             let blame = editor.blame.as_ref()?;
-                            let (_, blame_entry) = blame
+                            let (buffer_id, blame_entry) = blame
                                 .update(cx, |blame, cx| {
                                     let row_infos =
                                         snapshot.row_infos(snapshot.longest_row()).next()?;
                                     blame.blame_for_rows(&[row_infos], cx).next()
                                 })
                                 .flatten()?;
-                            let mut element = render_inline_blame_entry(blame_entry, style, cx)?;
+                            let mut element = render_inline_blame_entry(
+                                blame_entry,
+                                blame,
+                                buffer_id,
+                                style,
+                                cx,
+                            )?;
                             let inline_blame_padding =
                                 ProjectSettings::get_global(cx).git.inline_blame.padding as f32
                                     * em_advance;

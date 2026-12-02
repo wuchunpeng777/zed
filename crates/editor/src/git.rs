@@ -123,10 +123,17 @@ pub(super) enum DisplayDiffHunk {
 }
 
 #[derive(Clone)]
-pub(super) struct InlineBlamePopoverState {
-    pub(super) scroll_handle: ScrollHandle,
-    pub(super) commit_message: Option<ParsedCommitMessage>,
-    pub(super) markdown: Entity<Markdown>,
+pub(super) enum InlineBlamePopoverState {
+    Git {
+        scroll_handle: ScrollHandle,
+        commit_message: Option<ParsedCommitMessage>,
+        markdown: Entity<Markdown>,
+    },
+    Svn {
+        buffer: BufferId,
+        revision: u64,
+        tooltip: gpui::AnyView,
+    },
 }
 
 pub(super) struct InlineBlamePopover {
@@ -377,7 +384,7 @@ impl Editor {
         self.blame.as_ref()
     }
 
-    pub fn active_git_blame_entry(&self, cx: &mut App) -> Option<BlameEntry> {
+    pub fn active_blame_entry(&self, cx: &mut App) -> Option<(BufferId, BlameEntry)> {
         if !self.show_git_blame_inline
             || self.newest_selection_head_on_empty_line(cx)
             || !self.has_blame_entries(cx)
@@ -404,11 +411,48 @@ impl Editor {
                     .next()
             })
             .flatten()
-            .map(|(_, entry)| entry)
     }
 
     pub fn show_git_blame_gutter(&self) -> bool {
         self.show_git_blame_gutter
+    }
+
+    pub fn show_svn_blame_gutter(&self) -> bool {
+        self.show_svn_blame_gutter
+    }
+
+    pub fn blame_gutter_actions(&self, cx: &App) -> (bool, bool) {
+        let Some(project) = self.project() else {
+            return (true, false);
+        };
+        if self.blame().is_some_and(|blame| blame.read(cx).is_static()) {
+            return (true, false);
+        }
+
+        let git_store = project.read(cx).git_store().read(cx);
+        let buffers = self.buffer().read(cx).all_buffers();
+        let can_blame_svn = buffers
+            .iter()
+            .any(|buffer| git_store.can_blame_svn_buffer(buffer, cx));
+        let can_blame_git = !can_blame_svn
+            || buffers.iter().any(|buffer| {
+                git_store
+                    .repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
+                    .is_some()
+            });
+        (can_blame_git, can_blame_svn)
+    }
+
+    pub(super) fn can_blame_svn_buffer(&self, id: BufferId, cx: &App) -> bool {
+        self.project()
+            .zip(self.buffer().read(cx).buffer(id))
+            .is_some_and(|(project, buffer)| {
+                project
+                    .read(cx)
+                    .git_store()
+                    .read(cx)
+                    .can_blame_svn_buffer(&buffer, cx)
+            })
     }
 
     pub fn expand_selected_diff_hunks(&mut self, cx: &mut Context<Self>) {
@@ -428,9 +472,25 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.show_git_blame_gutter && !self.blame_gutter_actions(cx).0 {
+            return;
+        }
         self.show_git_blame_gutter = !self.show_git_blame_gutter;
 
         if self.show_git_blame_gutter && !self.has_blame_entries(cx) {
+            self.start_git_blame(true, window, cx);
+        }
+
+        cx.notify();
+    }
+
+    pub fn toggle_svn_blame(&mut self, _: &SvnBlame, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_svn_blame_gutter && !self.blame_gutter_actions(cx).1 {
+            return;
+        }
+        self.show_svn_blame_gutter = !self.show_svn_blame_gutter;
+
+        if self.show_svn_blame_gutter && !self.has_blame_entries(cx) {
             self.start_git_blame(true, window, cx);
         }
 
@@ -1953,8 +2013,14 @@ impl Editor {
         }
     }
 
-    pub(super) fn render_git_blame_gutter(&self, cx: &App) -> bool {
-        !self.mode().is_minimap() && self.show_git_blame_gutter && self.has_blame_entries(cx)
+    pub(super) fn render_blame_gutter(&self, cx: &App) -> bool {
+        !self.mode().is_minimap()
+            && (self.show_git_blame_gutter || self.show_svn_blame_gutter)
+            && self.blame().is_some_and(|blame| {
+                blame
+                    .read(cx)
+                    .has_gutter_entries(self.show_git_blame_gutter, self.show_svn_blame_gutter)
+            })
     }
 
     pub(super) fn render_git_blame_inline(&self, window: &Window, cx: &App) -> bool {
@@ -2009,27 +2075,44 @@ impl Editor {
                             return;
                         };
                         let blame = blame.read(cx);
-                        let details = blame.details_for_entry(buffer, &blame_entry);
-                        let markdown = cx.new(|cx| {
-                            Markdown::new(
-                                details
-                                    .as_ref()
-                                    .map(|message| message.message.clone())
-                                    .unwrap_or_default(),
-                                None,
-                                None,
-                                cx,
-                            )
-                        });
+                        let popover_state =
+                            if let Some(revision) = blame.svn_revision(buffer, &blame_entry) {
+                                let details = blame.svn_revision_details(buffer, revision, cx);
+                                let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
+                                let Some(tooltip) =
+                                    renderer.svn_blame_tooltip(blame_entry, revision, details, cx)
+                                else {
+                                    return;
+                                };
+                                InlineBlamePopoverState::Svn {
+                                    buffer,
+                                    revision,
+                                    tooltip,
+                                }
+                            } else {
+                                let details = blame.details_for_entry(buffer, &blame_entry);
+                                let markdown = cx.new(|cx| {
+                                    Markdown::new(
+                                        details
+                                            .as_ref()
+                                            .map(|message| message.message.clone())
+                                            .unwrap_or_default(),
+                                        None,
+                                        None,
+                                        cx,
+                                    )
+                                });
+                                InlineBlamePopoverState::Git {
+                                    scroll_handle: ScrollHandle::new(),
+                                    commit_message: details,
+                                    markdown,
+                                }
+                            };
                         editor.inline_blame_popover = Some(InlineBlamePopover {
                             position,
                             hide_task: None,
                             popover_bounds: None,
-                            popover_state: InlineBlamePopoverState {
-                                scroll_handle: ScrollHandle::new(),
-                                commit_message: details,
-                                markdown,
-                            },
+                            popover_state,
                             keyboard_grace: ignore_timeout,
                         });
                         cx.notify();
@@ -2120,6 +2203,7 @@ impl Editor {
         self.blame_subscription = Some(cx.observe_in(&blame, window, |_, _, _, cx| cx.notify()));
         self.blame = Some(blame);
         self.show_git_blame_gutter = true;
+        self.show_svn_blame_gutter = false;
         cx.notify();
     }
 

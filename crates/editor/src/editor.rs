@@ -1126,6 +1126,7 @@ pub struct Editor {
     auto_replace_emoji_shortcode: bool,
     jsx_tag_auto_close_enabled_buffers: HashSet<BufferId>,
     show_git_blame_gutter: bool,
+    show_svn_blame_gutter: bool,
     show_git_blame_inline: bool,
     show_git_blame_inline_delay_task: Option<Task<()>>,
     git_blame_inline_enabled: bool,
@@ -1270,7 +1271,7 @@ pub struct EditorSnapshot {
     show_runnables: Option<bool>,
     show_breakpoints: Option<bool>,
     show_bookmarks: Option<bool>,
-    git_blame_gutter_max_author_length: Option<usize>,
+    blame_gutter_text_widths: Option<(usize, usize)>,
     pub display_snapshot: DisplaySnapshot,
     pub placeholder_display_snapshot: Option<DisplaySnapshot>,
     is_focused: bool,
@@ -2300,16 +2301,26 @@ impl Editor {
                         GitStoreEvent::RepositoryAdded | GitStoreEvent::DiffBaseChanged(None) => {
                             this.buffer.read(cx).all_buffers()
                         }
-                        GitStoreEvent::SvnWorkingCopyAdded(worktree_id) => this
-                            .buffer
-                            .read(cx)
-                            .all_buffers()
-                            .into_iter()
-                            .filter(|buffer| {
-                                project::File::from_dyn(buffer.read(cx).file())
-                                    .is_some_and(|file| file.worktree_id(cx) == *worktree_id)
-                            })
-                            .collect(),
+                        GitStoreEvent::SvnWorkingCopyAdded(worktree_id)
+                        | GitStoreEvent::SvnBlameChanged(worktree_id) => {
+                            let buffers = this
+                                .buffer
+                                .read(cx)
+                                .all_buffers()
+                                .into_iter()
+                                .filter(|buffer| {
+                                    project::File::from_dyn(buffer.read(cx).file())
+                                        .is_some_and(|file| file.worktree_id(cx) == *worktree_id)
+                                })
+                                .collect::<HashSet<_>>();
+                            if !buffers.is_empty() {
+                                cx.notify();
+                            }
+                            if matches!(event, GitStoreEvent::SvnBlameChanged(_)) {
+                                return;
+                            }
+                            buffers
+                        }
                         GitStoreEvent::DiffBaseChanged(Some(repo_id)) => this
                             .buffer
                             .read(cx)
@@ -2537,6 +2548,7 @@ impl Editor {
             in_leading_whitespace: false,
             custom_context_menu: None,
             show_git_blame_gutter: false,
+            show_svn_blame_gutter: false,
             show_git_blame_inline: false,
             show_selection_menu: None,
             show_git_blame_inline_delay_task: None,
@@ -3157,16 +3169,24 @@ impl Editor {
     }
 
     pub fn snapshot(&self, window: &Window, cx: &mut App) -> EditorSnapshot {
-        let git_blame_gutter_max_author_length = self
-            .render_git_blame_gutter(cx)
+        let blame_gutter_text_widths = self
+            .render_blame_gutter(cx)
             .then(|| {
-                if let Some(blame) = self.blame.as_ref() {
-                    let max_author_length =
-                        blame.update(cx, |blame, cx| blame.max_author_length(cx));
-                    Some(max_author_length)
-                } else {
-                    None
-                }
+                self.blame.as_ref().map(|blame| {
+                    blame.update(cx, |blame, cx| {
+                        let author_length = blame.max_gutter_author_length(
+                            self.show_git_blame_gutter,
+                            self.show_svn_blame_gutter,
+                            cx,
+                        );
+                        let revision_length = if self.show_svn_blame_gutter {
+                            blame.max_revision_length()
+                        } else {
+                            ::git::SHORT_SHA_LENGTH
+                        };
+                        (author_length, revision_length)
+                    })
+                })
             })
             .flatten();
 
@@ -3187,7 +3207,7 @@ impl Editor {
             show_runnables: self.show_runnables,
             show_bookmarks: self.show_bookmarks,
             show_breakpoints: self.show_breakpoints,
-            git_blame_gutter_max_author_length,
+            blame_gutter_text_widths,
             scroll_anchor: self.scroll_manager.shared_scroll_anchor(cx),
             display_snapshot,
             placeholder_display_snapshot: self
@@ -3566,13 +3586,14 @@ impl Editor {
             cx.notify();
             return;
         }
-        if self.show_git_blame_gutter
+        if (self.show_git_blame_gutter || self.show_svn_blame_gutter)
             && !self
                 .blame
                 .as_ref()
                 .is_some_and(|blame| blame.read(cx).is_static())
         {
             self.show_git_blame_gutter = false;
+            self.show_svn_blame_gutter = false;
             cx.notify();
             return;
         }
@@ -4513,10 +4534,23 @@ impl Editor {
             "Set Breakpoint"
         };
 
-        let git_blame_msg = if self.show_git_blame_gutter {
-            "Close Git Blame"
+        let svn_blame = anchor
+            .buffer_id()
+            .is_some_and(|id| self.can_blame_svn_buffer(id, cx));
+        let (blame_msg, blame_action) = if svn_blame {
+            let msg = if self.show_svn_blame_gutter {
+                "Close SVN Blame"
+            } else {
+                "Open SVN Blame"
+            };
+            (msg, SvnBlame.boxed_clone())
         } else {
-            "Open Git Blame"
+            let msg = if self.show_git_blame_gutter {
+                "Close Git Blame"
+            } else {
+                "Open Git Blame"
+            };
+            (msg, Blame.boxed_clone())
         };
 
         let bookmark = self.bookmark_at_row(row, &snapshot, cx);
@@ -4691,12 +4725,16 @@ impl Editor {
                     }
                 })
                 .separator()
-                .entry(git_blame_msg, Some(Blame.boxed_clone()), {
+                .entry(blame_msg, Some(blame_action), {
                     let weak_editor = weak_editor.clone();
                     move |window, cx| {
                         weak_editor
                             .update(cx, |this, cx| {
-                                this.toggle_git_blame(&Blame, window, cx);
+                                if svn_blame {
+                                    this.toggle_svn_blame(&SvnBlame, window, cx);
+                                } else {
+                                    this.toggle_git_blame(&Blame, window, cx);
+                                }
                             })
                             .log_err();
                     }
@@ -12613,12 +12651,12 @@ impl EditorSnapshot {
             let show_bookmarks = self.show_bookmarks.unwrap_or(gutter_settings.bookmarks);
 
             let git_blame_entries_width =
-                self.git_blame_gutter_max_author_length
-                    .map(|max_author_length| {
+                self.blame_gutter_text_widths
+                    .map(|(max_author_length, max_revision_length)| {
                         let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
 
                         let max_char_count = max_author_length.min(renderer.max_author_length())
-                            + ::git::SHORT_SHA_LENGTH
+                            + max_revision_length
                             + renderer.max_timestamp_width(cx);
 
                         ch_advance * max_char_count

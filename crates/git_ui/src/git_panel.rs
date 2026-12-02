@@ -1706,7 +1706,8 @@ impl GitPanel {
                     | GitStoreEvent::ConflictsUpdated
                     | GitStoreEvent::DiffBaseChanged(_)
                     | GitStoreEvent::SvnStatusesChanged
-                    | GitStoreEvent::SvnWorkingCopyAdded(_) => {}
+                    | GitStoreEvent::SvnWorkingCopyAdded(_)
+                    | GitStoreEvent::SvnBlameChanged(_) => {}
                 },
             )
             .detach();

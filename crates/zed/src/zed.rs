@@ -6374,6 +6374,7 @@ mod tests {
                 "snippets",
                 "stash_picker",
                 "svg",
+                "svn",
                 "syntax_tree_view",
                 "tab_switcher",
                 "tabular_data",

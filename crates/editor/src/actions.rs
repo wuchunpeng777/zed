@@ -414,6 +414,15 @@ actions!(
 );
 
 actions!(
+    svn,
+    [
+        /// Shows Subversion blame information for the current file.
+        #[action(name = "Blame")]
+        SvnBlame
+    ]
+);
+
+actions!(
     markdown,
     [
         /// Toggles a block quote (`> `) prefix on the selected lines (or the

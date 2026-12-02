@@ -5,6 +5,8 @@ pub mod job_debug_queue;
 pub mod pending_op;
 mod svn;
 
+pub use svn::{SvnBlame, SvnBlameLine};
+
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
     buffer_store::{BufferStore, BufferStoreEvent},
@@ -1038,6 +1040,7 @@ pub enum GitStoreEvent {
     DiffBaseChanged(Option<RepositoryId>),
     SvnStatusesChanged,
     SvnWorkingCopyAdded(WorktreeId),
+    SvnBlameChanged(WorktreeId),
 }
 
 impl EventEmitter<RepositoryEvent> for Repository {}
@@ -2386,6 +2389,54 @@ impl GitStore {
                 }
             }
         })
+    }
+
+    pub fn can_blame_svn_buffer(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        let Some(path) = buffer.read(cx).project_path(cx) else {
+            return false;
+        };
+        self.svn.blame_root(path.worktree_id, &path.path).is_some()
+            && !Self::buffer_is_symlink(buffer, cx)
+            && self
+                .repository_and_path_for_project_path(&path, cx)
+                .is_none()
+    }
+
+    pub fn svn_blame_buffer(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Arc<SvnBlame>>>> {
+        if Self::buffer_is_symlink(buffer, cx) {
+            return Task::ready(Ok(None));
+        }
+        let buffer = buffer.read(cx);
+        let Some(path) = buffer.project_path(cx) else {
+            return Task::ready(Ok(None));
+        };
+        self.svn
+            .blame(path.worktree_id, buffer.remote_id(), path.path, cx)
+    }
+
+    pub fn svn_blame_revision_details(
+        &self,
+        buffer_id: BufferId,
+        revision: u64,
+        cx: &App,
+    ) -> Task<Result<Option<String>>> {
+        let Some(path) = self
+            .buffer_store
+            .read(cx)
+            .get(buffer_id)
+            .and_then(|buffer| buffer.read(cx).project_path(cx))
+        else {
+            return Task::ready(Ok(None));
+        };
+        let Some(root) = self.svn.blame_root(path.worktree_id, &path.path) else {
+            return Task::ready(Ok(None));
+        };
+        cx.background_executor()
+            .spawn(async move { svn::revision_details(&root, &path.path, revision).await })
     }
 
     pub fn get_permalink_to_line(
