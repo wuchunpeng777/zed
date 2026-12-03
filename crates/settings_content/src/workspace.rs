@@ -181,7 +181,7 @@ pub struct WorkspaceSettingsContent {
 #[with_fallible_options]
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct ItemSettingsContent {
-    /// Whether to show the Git file status on a tab item.
+    /// Whether to show Git and SVN file status colors in editor tabs.
     ///
     /// Default: false
     pub git_status: Option<bool>,

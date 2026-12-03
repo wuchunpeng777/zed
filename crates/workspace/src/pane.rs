@@ -28,7 +28,9 @@ use gpui::{
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
 use parking_lot::Mutex;
-use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath, WorktreeId};
+use project::{
+    DirectoryLister, Project, ProjectEntryId, ProjectPath, WorktreeId, git_store::GitStoreEvent,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{Settings, SettingsStore};
@@ -557,12 +559,20 @@ impl Pane {
             None
         };
 
+        let git_store = project.read(cx).git_store().clone();
         let subscriptions = vec![
             cx.on_focus(&focus_handle, window, Pane::focus_in),
             cx.on_focus_in(&focus_handle, window, Pane::focus_in),
             cx.on_focus_out(&focus_handle, window, Pane::focus_out),
             cx.observe_global_in::<SettingsStore>(window, Self::settings_changed),
             cx.subscribe(&project, Self::project_events),
+            cx.subscribe(&git_store, |_, _, event, cx| {
+                if matches!(event, GitStoreEvent::SvnStatusesChanged)
+                    && ItemSettings::get_global(cx).git_status
+                {
+                    cx.notify();
+                }
+            }),
         ];
 
         let handle = cx.entity().downgrade();

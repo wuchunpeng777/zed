@@ -777,17 +777,21 @@ impl Item for Editor {
                 .and_then(|buffer| {
                     let buffer = buffer.read(cx);
                     let path = buffer.project_path(cx)?;
-                    let buffer_id = buffer.remote_id();
                     let project = self.project()?.read(cx);
-                    let entry = project.entry_for_path(&path, cx)?;
-                    let status = project
-                        .git_store()
-                        .read(cx)
-                        .display_status_for_buffer_id(buffer_id, cx)?;
+                    let git_store = project.git_store().read(cx);
+                    let (git_summary, ignored) = project
+                        .entry_for_path(&path, cx)
+                        .and_then(|entry| {
+                            let status =
+                                git_store.display_status_for_buffer_id(buffer.remote_id(), cx)?;
+                            Some((status.summary(), entry.is_ignored))
+                        })
+                        .unwrap_or_default();
+                    let svn_summary = git_store.svn_summary(path.worktree_id, &path.path);
 
                     Some(entry_git_aware_label_color(
-                        status.summary(),
-                        entry.is_ignored,
+                        git_summary + svn_summary,
+                        ignored,
                         params.selected,
                     ))
                 })
