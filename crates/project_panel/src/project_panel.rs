@@ -2,6 +2,7 @@ mod dotnet_build;
 mod dotnet_creation;
 mod dotnet_project;
 mod dotnet_solution;
+mod dotnet_tree;
 mod new_file_template;
 pub mod project_panel_settings;
 mod undo;
@@ -67,7 +68,8 @@ use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
     IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, TintColor, Tooltip, WithScrollbar,
+    prelude::*,
 };
 use util::{
     ResultExt, TryFutureExt,
@@ -91,6 +93,10 @@ use zed_actions::{
 };
 
 use crate::{
+    dotnet_build::BuildAction,
+    dotnet_creation::CreationTarget,
+    dotnet_solution::ProjectEdit,
+    dotnet_tree::DotnetTree,
     new_file_template::CSharpTemplate,
     project_panel_settings::ProjectPanelScrollbarProxy,
     undo::{Change, UndoManager, already_exists_error, project_path_display},
@@ -163,6 +169,10 @@ pub struct ProjectPanel {
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
+    dotnet_target: Option<PathBuf>,
+    dotnet_tree: Option<Arc<DotnetTree>>,
+    dotnet_load: Task<()>,
+    show_solution: bool,
     diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
     diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
     diagnostic_summary_update: Task<()>,
@@ -579,10 +589,144 @@ impl FoldedAncestors {
     }
 }
 
+actions!(
+    workspace,
+    [
+        /// Opens a solution or C# project in the Project panel.
+        OpenDotnetSolution,
+        /// Focuses the Project panel.
+        ToggleDotnetSolutionPanel,
+    ]
+);
+
+pub fn is_dotnet_path(path: &Path) -> bool {
+    dotnet_tree::is_dotnet_file(path)
+}
+
+pub fn render_dotnet_build_controls(
+    workspace: Entity<Workspace>,
+    _: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let (target, legacy, active, running) = {
+        let workspace = workspace.read(cx);
+        let panel = workspace.panel::<ProjectPanel>(cx)?;
+        let tree = panel.read(cx).dotnet_tree.as_deref()?;
+        let (target, legacy) = tree.build_target();
+        (
+            target.to_path_buf(),
+            legacy,
+            dotnet_build::is_active(workspace, cx),
+            dotnet_build::is_running(workspace, cx),
+        )
+    };
+    let name = target.file_name()?.to_string_lossy();
+    let workspace = workspace.downgrade();
+    Some(
+        h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .children(
+                [
+                    (
+                        "dotnet-build",
+                        IconName::ToolHammer,
+                        format!("Build {name}"),
+                        BuildAction::Build,
+                        active,
+                    ),
+                    (
+                        "dotnet-stop",
+                        IconName::Stop,
+                        "Stop Build".to_owned(),
+                        BuildAction::Stop,
+                        !running,
+                    ),
+                    (
+                        "dotnet-rebuild",
+                        IconName::RefreshTitle,
+                        format!("Rebuild {name}"),
+                        BuildAction::Rebuild,
+                        active,
+                    ),
+                ]
+                .map(|(id, icon, title, action, disabled)| {
+                    let workspace = workspace.clone();
+                    let target = target.clone();
+                    IconButton::new(id, icon)
+                        .icon_size(IconSize::Small)
+                        .aria_label(title.clone())
+                        .tooltip(Tooltip::text(title))
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            let workspace = workspace.clone();
+                            let target = target.clone();
+                            window.defer(cx, move |window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        dotnet_build::activate(
+                                            workspace, target, legacy, action, window, cx,
+                                        );
+                                    })
+                                    .log_err();
+                            });
+                        })
+                }),
+            )
+            .into_any_element(),
+    )
+}
+
+pub fn open_dotnet_path(
+    workspace: &mut Workspace,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if !workspace.project().read(cx).is_local() {
+        workspace.show_error("Opening a .NET solution requires a local workspace", cx);
+        return;
+    }
+    if !is_dotnet_path(&path) {
+        workspace.show_error("Choose a .sln, .slnx, or .csproj file", cx);
+        return;
+    }
+    let panel = workspace.panel::<ProjectPanel>(cx).unwrap_or_else(|| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    panel.update(cx, |panel, cx| {
+        panel.load_dotnet_tree(path, true, window, cx)
+    });
+    workspace.reveal_panel::<ProjectPanel>(window, cx);
+    workspace.focus_panel::<ProjectPanel>(window, cx);
+    cx.notify();
+}
+
 pub fn init(cx: &mut App) {
     dotnet_build::init(cx);
-    dotnet_solution::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|workspace, _: &ToggleDotnetSolutionPanel, window, cx| {
+            workspace.toggle_panel_focus::<ProjectPanel>(window, cx);
+        });
+        workspace.register_action(|_, _: &OpenDotnetSolution, window, cx| {
+            let path = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Open Solution or Project".into()),
+            });
+            cx.spawn_in(window, async move |workspace, cx| {
+                if let Some(path) = path.await??.and_then(|paths| paths.into_iter().next()) {
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        open_dotnet_path(workspace, path, window, cx);
+                    })?;
+                }
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+        });
         workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
             workspace.toggle_panel_focus::<ProjectPanel>(window, cx);
         });
@@ -868,9 +1012,12 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
-                    project::Event::WorktreeUpdatedEntries(_, _)
-                    | project::Event::WorktreeAdded(_)
-                    | project::Event::WorktreeOrderChanged => {
+                    project::Event::WorktreeUpdatedEntries(id, changes) => {
+                        this.update_visible_entries(None, false, false, window, cx);
+                        this.reload_dotnet_on_changes(*id, changes, window, cx);
+                        cx.notify();
+                    }
+                    project::Event::WorktreeAdded(_) | project::Event::WorktreeOrderChanged => {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
@@ -977,6 +1124,10 @@ impl ProjectPanel {
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
+                dotnet_target: None,
+                dotnet_tree: None,
+                dotnet_load: Task::ready(()),
+                show_solution: true,
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
                 diagnostic_summary_update: Task::ready(()),
@@ -1104,8 +1255,152 @@ impl ProjectPanel {
         mut cx: AsyncWindowContext,
     ) -> Result<Entity<Self>> {
         workspace.update_in(&mut cx, |workspace, window, cx| {
-            ProjectPanel::new(workspace, window, cx)
+            workspace
+                .panel::<ProjectPanel>(cx)
+                .unwrap_or_else(|| ProjectPanel::new(workspace, window, cx))
         })
+    }
+
+    fn load_dotnet_tree(
+        &mut self,
+        target: PathBuf,
+        add_roots: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dotnet_target.as_ref() != Some(&target) {
+            self.dotnet_tree = None;
+            self.show_solution = true;
+        }
+        self.dotnet_target = Some(target.clone());
+        let fs = self.fs.clone();
+        let project = self.project.clone();
+        self.dotnet_load = cx.spawn_in(window, async move |panel, cx| {
+            let result = async {
+                if !add_roots {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                }
+                let tree = cx.background_spawn(DotnetTree::load(target, fs)).await?;
+                if add_roots {
+                    let mut roots = vec![tree.root_folder()];
+                    roots.extend(tree.projects.iter().filter_map(|entry| entry.path.parent()));
+                    for directory in roots.into_iter().unique() {
+                        let task = project.update(cx, |project, cx| {
+                            if project.visible_worktrees(cx).any(|root| {
+                                directory.starts_with(root.read(cx).abs_path().as_ref())
+                            }) {
+                                None
+                            } else {
+                                Some(project.find_or_create_worktree(directory, true, cx))
+                            }
+                        });
+                        if let Some(task) = task {
+                            task.await?;
+                        }
+                    }
+                }
+                anyhow::Ok(tree)
+            }
+            .await;
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    match result {
+                        Ok(tree) => {
+                            panel.dotnet_tree = Some(Arc::new(tree));
+                            panel.update_visible_entries(None, false, false, window, cx);
+                        }
+                        Err(error) => {
+                            panel.dotnet_target =
+                                panel.dotnet_tree.as_ref().map(|tree| tree.target.clone());
+                            panel
+                                .workspace
+                                .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                                .log_err();
+                        }
+                    }
+                    panel.notify_dotnet_toolbar(window, cx);
+                    cx.notify();
+                })
+                .log_err();
+        });
+        self.notify_dotnet_toolbar(window, cx);
+        cx.notify();
+    }
+
+    fn reload_dotnet_on_changes(
+        &mut self,
+        worktree: WorktreeId,
+        changes: &worktree::UpdatedEntriesSet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = &self.dotnet_tree else {
+            return;
+        };
+        let Some(worktree) = self.project.read(cx).worktree_for_id(worktree, cx) else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        let target_key = crate::dotnet_project::path_key(&tree.target);
+        if changes.iter().any(|(path, _, _)| {
+            if !is_dotnet_path(path.as_std_path()) {
+                return false;
+            }
+            let absolute = worktree.absolutize(path);
+            crate::dotnet_project::path_key(&absolute) == target_key
+                || tree.project(&absolute).is_some()
+        }) {
+            self.load_dotnet_tree(tree.target.clone(), false, window, cx);
+        }
+    }
+
+    fn notify_dotnet_toolbar(&self, window: &mut Window, cx: &mut App) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |_, cx| {
+            workspace.update(cx, |_, cx| cx.notify()).log_err();
+        });
+    }
+
+    fn render_dotnet_view_switcher(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let target = self.dotnet_target.as_ref()?;
+        let file_name = target.file_name()?.to_string_lossy().into_owned();
+        Some(
+            h_flex()
+                .id("dotnet-project-toolbar")
+                .flex_none()
+                .w_full()
+                .h_8()
+                .px_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .children(
+                    [
+                        (true, "solution-view", "Solution"),
+                        (false, "files-view", "Files"),
+                    ]
+                    .map(|(show_solution, id, label)| {
+                        Button::new(id, label)
+                            .size(ButtonSize::Compact)
+                            .toggle_state(self.show_solution == show_solution)
+                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                            .tooltip(Tooltip::text(if show_solution {
+                                format!("Show projects in {file_name}")
+                            } else {
+                                "Show all workspace files".to_owned()
+                            }))
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.show_solution = show_solution;
+                                panel.update_visible_entries(None, false, false, window, cx);
+                                panel.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }))
+                    }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn update_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1251,16 +1546,42 @@ impl ProjectPanel {
             let panel = cx.weak_entity();
             let focus_handle = self.focus_handle.clone();
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
-            let dotnet_path = (!is_dir
-                && worktree.is_local()
-                && project.is_local()
-                && file_name.extension().is_some_and(|extension| {
-                    ["sln", "slnx", "csproj"]
-                        .into_iter()
-                        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-                }))
-            .then(|| worktree.absolutize(&entry.path));
+            let local_path = (worktree.is_local() && project.is_local())
+                .then(|| worktree.absolutize(&entry.path));
+            let dotnet_path = local_path
+                .clone()
+                .filter(|path| !is_dir && is_dotnet_path(path));
+            let build = local_path.as_ref().and_then(|path| {
+                let tree = self.dotnet_tree.as_ref()?;
+                let (target, legacy) = tree.build_target();
+                if path == target || path == tree.root_folder() {
+                    Some((target.to_path_buf(), legacy))
+                } else {
+                    let project = tree.project(path)?;
+                    Some((project.path.clone(), project.legacy()))
+                }
+            });
+            let project_file = (!is_read_only)
+                .then_some(dotnet_path.as_ref())
+                .flatten()
+                .filter(|path| dotnet_tree::is_project_file(path))
+                .cloned();
+            let include = local_path
+                .filter(|path| !is_read_only && !is_dotnet_path(path))
+                .and_then(|path| {
+                    let owner = self.dotnet_tree.as_ref()?.project_for_path(&path, is_dir)?;
+                    let relative = path.strip_prefix(owner.path.parent()?).ok()?;
+                    let model = owner.model.as_ref().ok()?;
+                    let included = if is_dir {
+                        model.includes_folder(relative)
+                    } else {
+                        model.includes_path(relative)
+                    };
+                    (!included && model.legacy && !relative.as_os_str().is_empty())
+                        .then(|| (owner.path.clone(), path))
+                });
             let workspace = self.workspace.clone();
+            let project_handle = self.project.clone();
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
@@ -1290,22 +1611,92 @@ impl ProjectPanel {
 
             let has_pasteable_content = self.has_pasteable_content(cx);
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
-                let menu =
-                    menu.context(self.focus_handle.clone())
-                        .when_some(dotnet_path, |menu, path| {
-                            menu.entry("Open as .NET Solution", None, move |window, cx| {
+                let menu = menu
+                    .context(self.focus_handle.clone())
+                    .when_some(dotnet_path, |menu, path| {
+                        let workspace = workspace.clone();
+                        menu.entry("Open .NET Project", None, move |window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    open_dotnet_path(workspace, path.clone(), window, cx);
+                                })
+                                .log_err();
+                        })
+                        .entry("Open Project File as Text", None, {
+                            let panel = panel.clone();
+                            move |_, cx| {
+                                panel
+                                    .update(cx, |_, cx| {
+                                        cx.emit(Event::OpenedEntry {
+                                            entry_id,
+                                            focus_opened_item: true,
+                                            allow_preview: false,
+                                        })
+                                    })
+                                    .log_err();
+                            }
+                        })
+                    })
+                    .when_some(build, |menu, (target, legacy)| {
+                        let workspace = workspace.clone();
+                        menu.entry("Build .NET Target", None, move |window, cx| {
+                            let workspace = workspace.clone();
+                            let target = target.clone();
+                            window.defer(cx, move |window, cx| {
                                 workspace
                                     .update(cx, |workspace, cx| {
-                                        crate::dotnet_solution::open_path(
+                                        dotnet_build::activate(
                                             workspace,
-                                            path.clone(),
+                                            target,
+                                            legacy,
+                                            BuildAction::Build,
                                             window,
                                             cx,
                                         );
                                     })
                                     .log_err();
-                            })
-                        });
+                            });
+                        })
+                    })
+                    .when_some(project_file, |menu, path| {
+                        let workspace = workspace.clone();
+                        let project = project_handle.clone();
+                        menu.submenu(".NET Project", move |mut menu, _, _| {
+                            for operation in [
+                                ProjectEdit::AddProjectReference,
+                                ProjectEdit::AddAssemblyReference,
+                                ProjectEdit::IncludeFiles,
+                                ProjectEdit::IncludeFolder,
+                            ] {
+                                let operation = operation.clone();
+                                let (workspace, project, path) =
+                                    (workspace.clone(), project.clone(), path.clone());
+                                menu = menu.entry(operation.label(), None, move |window, cx| {
+                                    dotnet_solution::edit(
+                                        workspace.clone(),
+                                        project.clone(),
+                                        path.clone(),
+                                        operation.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            menu
+                        })
+                    })
+                    .when_some(include, |menu, (project_file, path)| {
+                        menu.entry("Include in Project", None, move |window, cx| {
+                            dotnet_solution::edit(
+                                workspace.clone(),
+                                project_handle.clone(),
+                                project_file.clone(),
+                                ProjectEdit::IncludeSelection(vec![path.clone()]),
+                                window,
+                                cx,
+                            );
+                        })
+                    });
                 menu.map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
@@ -2212,10 +2603,16 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, entry)) = self.selected_entry(cx) {
+        if let Some((worktree, entry)) = self.selected_entry(cx) {
             if entry.is_file() {
                 if split_direction.is_some() {
                     self.split_entry(entry.id, allow_preview, split_direction, cx);
+                } else if worktree.is_local()
+                    && self.project.read(cx).is_local()
+                    && is_dotnet_path(entry.path.as_std_path())
+                {
+                    let path = worktree.absolutize(&entry.path);
+                    self.load_dotnet_tree(path, true, window, cx);
                 } else {
                     self.open_entry(entry.id, focus_opened_item, allow_preview, cx);
                 }
@@ -2391,11 +2788,15 @@ impl ProjectPanel {
             new_project_path = (worktree_id, new_path).into();
             if worktree.read(cx).is_local() && self.project.read(cx).is_local() {
                 let worktree = worktree.read(cx);
-                dotnet_creation = Some((
-                    self.project.clone(),
-                    worktree.abs_path(),
-                    worktree.absolutize(&new_project_path.path),
-                ));
+                let path = worktree.absolutize(&new_project_path.path);
+                let target = if let Some(tree) = &self.dotnet_tree {
+                    tree.project_for_path(&path, is_dir)
+                        .filter(|owner| owner.legacy())
+                        .map(|owner| CreationTarget::Project(owner.path.clone()))
+                } else {
+                    Some(CreationTarget::Worktree(worktree.abs_path()))
+                };
+                dotnet_creation = target.map(|target| (self.project.clone(), target, path));
             }
             edit_task = if let Some(template) = file_template
                 && worktree.read(cx).is_local()
@@ -2578,15 +2979,9 @@ impl ProjectPanel {
                     }
                 }
             }
-            if let Some((project, worktree_root, path)) = dotnet_creation {
-                crate::dotnet_creation::include_created_entry(
-                    &project,
-                    &worktree_root,
-                    path,
-                    is_dir,
-                    cx,
-                )
-                .await?;
+            if let Some((project, target, path)) = dotnet_creation {
+                crate::dotnet_creation::include_created_entry(&project, target, path, is_dir, cx)
+                    .await?;
             }
             Ok(())
         }))
@@ -4899,6 +5294,7 @@ impl ProjectPanel {
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
+        let solution = self.dotnet_tree.clone().filter(|_| self.show_solution);
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
@@ -4925,7 +5321,19 @@ impl ProjectPanel {
                             GitTraversal::new(&repo_snapshots, worktree_snapshot.entries(true, 0));
                         let mut auto_folded_ancestors = vec![];
                         let worktree_abs_path = worktree_snapshot.abs_path();
+                        let is_shown_in_solution = |entry: &Entry| {
+                            solution.as_ref().is_none_or(|tree| {
+                                let path = worktree_abs_path.join(entry.path.as_std_path());
+                                tree.shows_path(&path, entry.is_dir())
+                            })
+                        };
                         while let Some(entry) = entry_iter.entry() {
+                            if !is_shown_in_solution(entry.entry) {
+                                if !entry_iter.advance_to_sibling() {
+                                    entry_iter.advance();
+                                }
+                                continue;
+                            }
                             if hide_root && Some(entry.entry) == worktree_snapshot.root_entry() {
                                 if new_entry_parent_id == Some(entry.id) {
                                     visible_worktree_entries.push(Self::create_new_git_entry(
@@ -4943,8 +5351,9 @@ impl ProjectPanel {
                                 if !new_state.is_unfolded(&entry.id)
                                     && let Some(root_path) = worktree_snapshot.root_entry()
                                 {
-                                    let mut child_entries =
-                                        worktree_snapshot.child_entries(&entry.path);
+                                    let mut child_entries = worktree_snapshot
+                                        .child_entries(&entry.path)
+                                        .filter(|child| is_shown_in_solution(child));
                                     if let Some(child) = child_entries.next()
                                         && entry.path != root_path.path
                                         && child_entries.next().is_none()
@@ -5015,6 +5424,7 @@ impl ProjectPanel {
                                     && !precedes_new_entry
                                     && !worktree_snapshot.child_entries(&entry.path).any(|child| {
                                         is_entry_shown(child, hide_gitignore, hide_hidden)
+                                            && is_shown_in_solution(child)
                                     })
                                 {
                                     new_state.empty_dir_ids.insert(entry.id);
@@ -6890,6 +7300,20 @@ impl ProjectPanel {
                         let preview_tabs_enabled =
                             PreviewTabsSettings::get_global(cx).enable_preview_from_project_panel;
                         let click_count = event.click_count();
+                        if let Some(worktree) = project_panel
+                            .project
+                            .read(cx)
+                            .worktree_for_id(worktree_id, cx)
+                            && project_panel.project.read(cx).is_local()
+                            && let Some(entry) = worktree.read(cx).entry_for_id(entry_id)
+                            && is_dotnet_path(entry.path.as_std_path())
+                        {
+                            if click_count > 1 {
+                                let path = worktree.read(cx).absolutize(&entry.path);
+                                project_panel.load_dotnet_tree(path, true, window, cx);
+                            }
+                            return;
+                        }
                         let focus_opened_item = click_count > 1;
                         let allow_preview = preview_tabs_enabled && click_count == 1;
                         project_panel.open_entry(entry_id, focus_opened_item, allow_preview, cx);
@@ -7832,6 +8256,7 @@ impl Render for ProjectPanel {
         }
 
         let has_worktree = !self.state.visible_entries.is_empty();
+        let dotnet_toolbar = self.render_dotnet_view_switcher(cx);
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -8028,6 +8453,7 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .children(dotnet_toolbar)
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {

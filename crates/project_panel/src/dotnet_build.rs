@@ -34,6 +34,13 @@ actions!(
 
 const MAX_OUTPUT_LINES: usize = 10_000;
 
+#[derive(Clone, Copy)]
+pub(super) enum BuildAction {
+    Build,
+    Stop,
+    Rebuild,
+}
+
 pub(super) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _: &mut Context<Workspace>| {
         workspace.register_action(|workspace, _: &ToggleDotnetBuildPanel, window, cx| {
@@ -44,33 +51,40 @@ pub(super) fn init(cx: &mut App) {
     .detach();
 }
 
-pub(super) fn show(
+pub(super) fn activate(
     workspace: &mut Workspace,
     target: PathBuf,
     legacy: bool,
+    action: BuildAction,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    ensure_panel(workspace, window, cx).update(cx, |panel, cx| {
-        if !panel.status.is_active() {
-            if panel
-                .target
-                .as_ref()
-                .is_some_and(|current| current.path != target)
-            {
-                panel.status = BuildStatus::Idle;
-                panel.output.clear();
-                panel.scroll = UniformListScrollHandle::new();
-            }
-            panel.target = Some(BuildTarget {
-                path: target,
-                legacy,
+    match action {
+        BuildAction::Build | BuildAction::Rebuild => {
+            ensure_panel(workspace, window, cx).update(cx, |panel, cx| {
+                panel.select_target(target, legacy, cx);
+                panel.start(matches!(action, BuildAction::Rebuild), window, cx);
             });
-            cx.notify();
+            workspace.reveal_panel::<DotnetBuildPanel>(window, cx);
         }
-    });
-    workspace.reveal_panel::<DotnetBuildPanel>(window, cx);
-    workspace.focus_panel::<DotnetBuildPanel>(window, cx);
+        BuildAction::Stop => {
+            if let Some(panel) = workspace.panel::<DotnetBuildPanel>(cx) {
+                panel.update(cx, |panel, cx| panel.stop(cx));
+            }
+        }
+    }
+}
+
+pub(super) fn is_running(workspace: &Workspace, cx: &App) -> bool {
+    workspace
+        .panel::<DotnetBuildPanel>(cx)
+        .is_some_and(|panel| panel.read(cx).status == BuildStatus::Running)
+}
+
+pub(super) fn is_active(workspace: &Workspace, cx: &App) -> bool {
+    workspace
+        .panel::<DotnetBuildPanel>(cx)
+        .is_some_and(|panel| panel.read(cx).status.is_active())
 }
 
 fn ensure_panel(
@@ -91,6 +105,15 @@ fn ensure_panel(
         status: BuildStatus::Idle,
         stop: None,
     });
+    let mut last_status = BuildStatus::Idle;
+    cx.observe(&panel, move |_, panel, cx| {
+        let status = panel.read(cx).status;
+        if status != last_status {
+            last_status = status;
+            cx.notify();
+        }
+    })
+    .detach();
     workspace.add_panel(panel.clone(), window, cx);
     panel
 }
@@ -147,6 +170,23 @@ struct DotnetBuildPanel {
 }
 
 impl DotnetBuildPanel {
+    fn select_target(&mut self, path: PathBuf, legacy: bool, cx: &mut Context<Self>) {
+        if self.status.is_active() {
+            return;
+        }
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|current| current.path != path)
+        {
+            self.status = BuildStatus::Idle;
+            self.output.clear();
+            self.scroll = UniformListScrollHandle::new();
+        }
+        self.target = Some(BuildTarget { path, legacy });
+        cx.notify();
+    }
+
     fn start(&mut self, rebuild: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.status.is_active() {
             return;

@@ -31,7 +31,10 @@ use util::debug_panic;
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
 use workspace::PathList;
 use workspace::item::ItemHandle;
-use workspace::{AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, OpenResult, ProjectFileOpener,
+    SerializedWorkspaceLocation,
+};
 
 #[derive(Default, Debug)]
 pub struct OpenRequest {
@@ -469,6 +472,12 @@ fn connect_to_cli(
     Ok((async_request_rx, Box::new(response_tx)))
 }
 
+pub struct OpenedPaths {
+    pub window: WindowHandle<MultiWorkspace>,
+    pub items: Vec<Option<Result<Box<dyn ItemHandle>>>>,
+    opened_project_file: bool,
+}
+
 pub async fn open_paths_with_positions(
     path_positions: &[PathWithPosition],
     diff_paths: &[[String; 2]],
@@ -476,19 +485,28 @@ pub async fn open_paths_with_positions(
     app_state: Arc<AppState>,
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
-) -> Result<(
-    WindowHandle<MultiWorkspace>,
-    Vec<Option<Result<Box<dyn ItemHandle>>>>,
-)> {
-    let paths = path_positions
+) -> Result<OpenedPaths> {
+    let mut paths = path_positions
         .iter()
         .map(|path_with_position| path_with_position.path.clone())
         .collect::<Vec<_>>();
+    let project_file_opener = cx.update(|cx| cx.try_global::<ProjectFileOpener>().copied());
+    let project_file = match project_file_opener {
+        Some(opener) => {
+            let unpositioned = paths
+                .iter_mut()
+                .zip(path_positions)
+                .filter_map(|(path, position)| position.row.is_none().then_some(path));
+            opener.redirect(unpositioned, app_state.fs.as_ref()).await
+        }
+        None => None,
+    };
+    let opened_project_file = project_file.is_some();
 
     let OpenResult {
         window: multi_workspace,
+        workspace,
         opened_items: mut items,
-        ..
     } = cx
         .update(|cx| workspace::open_paths(&paths, app_state.clone(), open_options, cx))
         .await?;
@@ -565,8 +583,9 @@ pub async fn open_paths_with_positions(
         }
     }
 
-    for (item, path) in items.iter_mut().zip(&paths) {
+    for (item, path_with_position) in items.iter_mut().zip(path_positions) {
         if let Some(Err(error)) = item {
+            let path = &path_with_position.path;
             *error = anyhow!("error opening {path:?}: {error:#}");
         }
     }
@@ -577,7 +596,19 @@ pub async fn open_paths_with_positions(
         .collect::<Vec<_>>();
     navigate_to_positions(&multi_workspace, items_for_navigation, path_positions, cx);
 
-    Ok((multi_workspace, items))
+    if let Some(project_file) = project_file {
+        multi_workspace.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                project_file.activate(workspace, window, cx);
+            });
+        })?;
+    }
+
+    Ok(OpenedPaths {
+        window: multi_workspace,
+        items,
+        opened_project_file,
+    })
 }
 
 pub async fn handle_cli_connection(
@@ -1014,7 +1045,11 @@ async fn open_local_workspace(
     let paths_with_position =
         derive_paths_with_position(app_state.fs.as_ref(), workspace_paths).await;
 
-    let (workspace, items) = match open_paths_with_positions(
+    let OpenedPaths {
+        window: workspace,
+        items,
+        opened_project_file,
+    } = match open_paths_with_positions(
         &paths_with_position,
         &diff_paths,
         diff_all,
@@ -1047,8 +1082,9 @@ async fn open_local_workspace(
     // If --wait flag is used with no paths, or a directory, then wait until
     // the entire workspace is closed.
     if open_options.wait {
-        let mut wait_for_window_close = paths_with_position.is_empty() && diff_paths.is_empty();
-        if user_provided_paths {
+        let mut wait_for_window_close =
+            opened_project_file || (paths_with_position.is_empty() && diff_paths.is_empty());
+        if user_provided_paths && !wait_for_window_close {
             for path_with_position in &paths_with_position {
                 if app_state.fs.is_dir(&path_with_position.path).await {
                     wait_for_window_close = true;
@@ -1872,6 +1908,70 @@ mod tests {
                 .to_string()
                 .contains("missing repo query parameter")
         );
+    }
+
+    #[gpui::test]
+    async fn test_open_project_file_uses_parent_folder_unless_positioned(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct OpenedProjectFiles(Vec<PathBuf>);
+        impl Global for OpenedProjectFiles {}
+
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            cx.set_global(ProjectFileOpener {
+                matches: project_panel::is_dotnet_path,
+                open: |_, path, _, cx| cx.default_global::<OpenedProjectFiles>().0.push(path),
+            });
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/root"), json!({ "Game.csproj": "first\nsecond\n" }))
+            .await;
+
+        let project_file = PathBuf::from(path!("/root/Game.csproj"));
+        let opened = open_paths_with_positions(
+            &[PathWithPosition::from_path(project_file.clone())],
+            &[],
+            false,
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("open C# project");
+        assert!(opened.opened_project_file);
+        assert!(opened.items.iter().all(Option::is_none));
+        opened
+            .window
+            .read_with(cx, |window, cx| {
+                let project = window.workspace().read(cx).project().read(cx);
+                let roots = project
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                    .collect::<Vec<_>>();
+                assert_eq!(roots, [PathBuf::from(path!("/root"))]);
+                assert_eq!(cx.global::<OpenedProjectFiles>().0, [project_file.clone()]);
+            })
+            .expect("read project workspace");
+
+        let opened = open_paths_with_positions(
+            &[PathWithPosition {
+                path: project_file,
+                row: Some(2),
+                column: None,
+            }],
+            &[],
+            false,
+            app_state,
+            OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("open project XML at a source line");
+        assert!(!opened.opened_project_file);
+        assert!(matches!(opened.items.as_slice(), [Some(Ok(_))]));
+        cx.update(|cx| assert_eq!(cx.global::<OpenedProjectFiles>().0.len(), 1));
     }
 
     #[gpui::test]

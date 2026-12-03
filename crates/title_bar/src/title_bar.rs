@@ -215,6 +215,10 @@ fn set_window_layout(layout: WindowLayout, cx: &App) {
     drop(AgentSettings::set_layout(layout, fs, cx));
 }
 
+pub struct RightAccessory(pub fn(Entity<Workspace>, &mut Window, &mut App) -> Option<AnyElement>);
+
+impl gpui::Global for RightAccessory {}
+
 pub struct TitleBar {
     platform_titlebar: Entity<PlatformTitleBar>,
     project: Entity<Project>,
@@ -394,11 +398,16 @@ impl Render for TitleBar {
                 client::Status::SignedOut | client::Status::AuthenticationError
             );
 
+        let right_accessory = self.workspace.upgrade().and_then(|workspace| {
+            let render = cx.try_global::<RightAccessory>()?.0;
+            render(workspace, window, cx)
+        });
         children.push(
             h_flex()
                 .pr_1()
                 .gap_1()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(right_accessory)
                 .child(self.render_call_controls(window, cx))
                 .children(self.render_connection_status(status, cx))
                 .child(self.update_version.clone())

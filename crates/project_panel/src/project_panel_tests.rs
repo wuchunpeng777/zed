@@ -31,6 +31,68 @@ use workspace::{
 };
 
 #[gpui::test]
+async fn test_dotnet_titlebar_build_reveals_output_with_the_project_panel_open(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    struct BuildControls(WeakEntity<Workspace>);
+    impl Render for BuildControls {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let controls = self
+                .0
+                .upgrade()
+                .and_then(|workspace| render_dotnet_build_controls(workspace, window, cx));
+            div().h_8().children(controls)
+        }
+    }
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/workspace"), json!({ "File.cs": "" }))
+        .await;
+    fs.insert_tree(
+        path!("/external"),
+        json!({ "Game.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\" />" }),
+    )
+    .await;
+    // An outside target makes validation fail synchronously, without spawning MSBuild.
+    let tree = DotnetTree::load(PathBuf::from(path!("/external/Game.csproj")), fs.clone())
+        .await
+        .expect("load C# project");
+    let project = Project::test(fs, [Path::new(path!("/workspace"))], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .expect("read workspace");
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        panel.update(cx, |panel, _| panel.dotnet_tree = Some(Arc::new(tree)));
+        workspace.add_panel(panel, window, cx);
+        workspace.reveal_panel::<ProjectPanel>(window, cx);
+        workspace.focus_panel::<ProjectPanel>(window, cx);
+        let workspace_handle = cx.weak_entity();
+        let controls = cx.new(|_| BuildControls(workspace_handle));
+        workspace.set_titlebar_item(controls.into(), window, cx);
+    });
+    cx.run_until_parked();
+
+    let build_button = cx
+        .debug_bounds("ICON-ToolHammer")
+        .expect("title bar build button");
+    cx.simulate_click(build_button.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    workspace.read_with(cx, |workspace, cx| {
+        let dock = workspace.dock_at_position(DockPosition::Bottom).read(cx);
+        assert_eq!(
+            dock.visible_panel().map(|panel| panel.persistent_name()),
+            Some("DotnetBuildPanel")
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_visible_list(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

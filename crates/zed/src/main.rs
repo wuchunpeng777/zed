@@ -758,6 +758,13 @@ fn main() {
         project_bookmarks::init(cx);
         project_symbols::init(cx);
         project_panel::init(cx);
+        cx.set_global(title_bar::RightAccessory(
+            project_panel::render_dotnet_build_controls,
+        ));
+        cx.set_global(workspace::ProjectFileOpener {
+            matches: project_panel::is_dotnet_path,
+            open: project_panel::open_dotnet_path,
+        });
         outline_panel::init(cx);
         tasks_ui::init(cx);
         snippets_ui::init(cx);
@@ -1710,7 +1717,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 cx.spawn(async move |cx| {
                     let paths_with_position =
                         derive_paths_with_position(app_state.fs.as_ref(), request.open_paths).await;
-                    let (workspace, _results) = open_paths_with_positions(
+                    let opened = open_paths_with_positions(
                         &paths_with_position,
                         &[],
                         false,
@@ -1720,7 +1727,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     )
                     .await?;
 
-                    workspace
+                    opened
+                        .window
                         .update(cx, |multi_workspace, window, cx| {
                             multi_workspace
                                 .workspace()
@@ -1779,7 +1787,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
         task = Some(cx.spawn(async move |cx| {
             let paths_with_position =
                 derive_paths_with_position(app_state.fs.as_ref(), request.open_paths).await;
-            let (_window, results) = open_paths_with_positions(
+            let opened = open_paths_with_positions(
                 &paths_with_position,
                 &request.diff_paths,
                 request.diff_all,
@@ -1791,7 +1799,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 cx,
             )
             .await?;
-            for result in results.into_iter().flatten() {
+            for result in opened.items.into_iter().flatten() {
                 if let Err(err) = result {
                     log::error!("Error opening path: {err:#}");
                 }

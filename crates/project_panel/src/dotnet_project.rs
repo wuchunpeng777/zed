@@ -672,7 +672,7 @@ fn lexical_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn relative_path(project_file: &Path, target: &Path) -> Result<PathBuf> {
+pub(super) fn relative_path(project_file: &Path, target: &Path) -> Result<PathBuf> {
     let base = lexical_path(
         project_file
             .parent()
@@ -709,7 +709,7 @@ fn relative_path(project_file: &Path, target: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn path_key(path: &Path) -> String {
+pub(super) fn path_key(path: &Path) -> String {
     path_match_key(normalize_item_path(&path.to_string_lossy()))
 }
 

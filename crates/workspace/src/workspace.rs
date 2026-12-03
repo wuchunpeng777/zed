@@ -963,19 +963,29 @@ pub fn prompt_for_open_path_and_open(
         cx,
     );
     let multi_workspace_handle = window.window_handle().downcast::<MultiWorkspace>();
+    let project_file_opener = cx.try_global::<ProjectFileOpener>().copied();
     cx.spawn_in(window, async move |workspace, cx| {
         let Some(OpenPathPromptResult {
-            paths,
+            mut paths,
             open_in_new_window,
         }) = paths.await.log_err().flatten()
         else {
             return;
         };
+        let project_file = match project_file_opener {
+            Some(opener) => {
+                opener
+                    .redirect(paths.iter_mut(), app_state.fs.as_ref())
+                    .await
+            }
+            None => None,
+        };
         if !open_in_new_window {
             let is_local = workspace
                 .read_with(cx, |workspace, cx| workspace.project().read(cx).is_local())
                 .unwrap_or(false);
-            if is_local
+            if project_file.is_none()
+                && is_local
                 && !futures::future::join_all(paths.iter().map(|path| app_state.fs.is_dir(path)))
                     .await
                     .into_iter()
@@ -1018,8 +1028,14 @@ pub fn prompt_for_open_path_and_open(
             if let Some(handle) = multi_workspace_handle {
                 if let Ok(task) = handle.update(cx, |multi_workspace, window, cx| {
                     multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
-                }) {
-                    task.await.log_err();
+                }) && let Some(workspace) = task.await.log_err()
+                    && let Some(project_file) = project_file
+                {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            project_file.activate(workspace, window, cx);
+                        })
+                        .log_err();
                 }
                 return;
             }
@@ -1035,11 +1051,72 @@ pub fn prompt_for_open_path_and_open(
                 },
                 cx,
             )
-        }) {
-            task.await.log_err();
+        }) && let Some(result) = task.await.log_err()
+            && let Some(project_file) = project_file
+        {
+            result
+                .window
+                .update(cx, |_, window, cx| {
+                    result.workspace.update(cx, |workspace, cx| {
+                        project_file.activate(workspace, window, cx);
+                    });
+                })
+                .log_err();
         }
     })
     .detach();
+}
+
+#[derive(Clone, Copy)]
+pub struct ProjectFileOpener {
+    pub matches: fn(&Path) -> bool,
+    pub open: fn(&mut Workspace, PathBuf, &mut Window, &mut Context<Workspace>),
+}
+
+impl Global for ProjectFileOpener {}
+
+pub struct ProjectFileOpen {
+    path: PathBuf,
+    opener: ProjectFileOpener,
+}
+
+impl ProjectFileOpener {
+    pub async fn redirect<'a>(
+        self,
+        paths: impl IntoIterator<Item = &'a mut PathBuf>,
+        fs: &dyn Fs,
+    ) -> Option<ProjectFileOpen> {
+        let mut selected = None;
+        for path in paths {
+            if !(self.matches)(path) || !fs.is_file(path).await {
+                continue;
+            }
+            let canonical = fs.canonicalize(path).await.unwrap_or_else(|_| path.clone());
+            let Some(root) = canonical.parent() else {
+                continue;
+            };
+            *path = root.to_path_buf();
+            selected = Some(ProjectFileOpen {
+                path: canonical,
+                opener: self,
+            });
+        }
+        selected
+    }
+}
+
+impl ProjectFileOpen {
+    pub fn activate(
+        self,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let project = workspace.project().read(cx);
+        if project.is_local() && project.find_worktree(&self.path, cx).is_some() {
+            (self.opener.open)(workspace, self.path, window, cx);
+        }
+    }
 }
 
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {

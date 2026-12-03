@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -75,17 +75,37 @@ fn ensure_project_file_is_saved(
     Ok(())
 }
 
-pub(crate) async fn include_created_entry(
+pub(super) enum CreationTarget {
+    Project(PathBuf),
+    Worktree(Arc<Path>),
+}
+
+pub(super) async fn include_created_entry(
     project: &Entity<Project>,
-    worktree_root: &Path,
+    target: CreationTarget,
     path: PathBuf,
     is_directory: bool,
     cx: &mut AsyncWindowContext,
 ) -> Result<()> {
-    let fs = project.read_with(cx, |project, _| project.fs().clone());
-    let Some(project_file) = nearest_legacy_project(fs.as_ref(), worktree_root, &path).await?
-    else {
-        return Ok(());
+    let project_file = match target {
+        CreationTarget::Project(project_file) => {
+            let Some(root) = project_file.parent() else {
+                return Ok(());
+            };
+            if !should_include_created_path(root, &path) {
+                return Ok(());
+            }
+            project_file
+        }
+        CreationTarget::Worktree(worktree_root) => {
+            let fs = project.read_with(cx, |project, _| project.fs().clone());
+            let Some(project_file) =
+                nearest_legacy_project(fs.as_ref(), &worktree_root, &path).await?
+            else {
+                return Ok(());
+            };
+            project_file
+        }
     };
     edit_project_file(project, &project_file, cx, |source| {
         include_paths(source, &project_file, &[(path, is_directory)])
@@ -105,17 +125,7 @@ async fn nearest_legacy_project(
     worktree_root: &Path,
     created: &Path,
 ) -> Result<Option<PathBuf>> {
-    let relative = created.strip_prefix(worktree_root)?;
-    if relative.components().any(|component| {
-        let part = component.as_os_str();
-        [".git", ".zed", ".vs", "bin", "obj"]
-            .iter()
-            .any(|ignored| part.eq_ignore_ascii_case(ignored))
-    }) || created.extension().is_some_and(|extension| {
-        ["csproj", "sln", "slnx"]
-            .iter()
-            .any(|project_extension| extension.eq_ignore_ascii_case(project_extension))
-    }) {
+    if !should_include_created_path(worktree_root, created) {
         return Ok(None);
     }
 
@@ -153,4 +163,15 @@ async fn nearest_legacy_project(
         }
     }
     Ok(None)
+}
+
+fn should_include_created_path(root: &Path, created: &Path) -> bool {
+    created.strip_prefix(root).is_ok_and(|relative| {
+        !relative.components().any(|component| {
+            let part = component.as_os_str();
+            [".git", ".zed", ".vs", "bin", "obj"]
+                .iter()
+                .any(|ignored| part.eq_ignore_ascii_case(ignored))
+        }) && !crate::is_dotnet_path(created)
+    })
 }
