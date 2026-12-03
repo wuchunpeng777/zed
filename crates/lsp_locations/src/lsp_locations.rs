@@ -31,6 +31,7 @@ use workspace::pane::NavigationEntry;
 use workspace::{Item, ModalView, Toast, Workspace};
 
 mod quick_definition;
+mod reference_access;
 mod references_panel;
 use references_panel::OpenReferenceTab;
 
@@ -818,6 +819,18 @@ struct LocationMatch {
     line_number: u32,
 }
 
+impl LocationMatch {
+    fn preview_update(&self) -> picker::PreviewUpdate {
+        picker::PreviewUpdate::from_buffer(
+            self.buffer.clone(),
+            picker::MatchLocation {
+                anchor_range: self.anchor_range.clone(),
+                range: self.range.clone(),
+            },
+        )
+    }
+}
+
 /// A row in the grouped display list: a non-selectable file header, a match, or
 /// a separator between file groups. `selected_index` indexes into this list.
 enum Entry {
@@ -913,11 +926,15 @@ impl LspLocationsDelegate {
             .position(|entry| matches!(entry, Entry::Match(_)))
     }
 
-    fn selected_location_match(&self) -> Option<&LocationMatch> {
+    fn selected_match_index(&self) -> Option<usize> {
         match self.entries.get(self.selected_index)? {
-            Entry::Match(match_index) => self.all_matches.get(*match_index),
+            Entry::Match(match_index) => Some(*match_index),
             Entry::Header(_) | Entry::Separator => None,
         }
+    }
+
+    fn selected_location_match(&self) -> Option<&LocationMatch> {
+        self.all_matches.get(self.selected_match_index()?)
     }
 
     fn open_selected(&mut self, split: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -965,6 +982,7 @@ impl LspLocationsDelegate {
             return;
         };
         let matches = self.all_matches.clone();
+        let selected_match = self.selected_match_index();
         let origin = self.origin.clone();
         let requests = cx.default_global::<ReferenceRequests>();
         requests.latest.remove(&workspace.downgrade());
@@ -978,7 +996,7 @@ impl LspLocationsDelegate {
                     query,
                     matches,
                     origin,
-                    OpenReferenceTab::Pin,
+                    OpenReferenceTab::Pin { selected_match },
                     workspace,
                     window,
                     cx,
@@ -1164,14 +1182,8 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<picker::PreviewUpdate> {
-        let location_match = self.selected_location_match()?;
-        Some(picker::PreviewUpdate::from_buffer(
-            location_match.buffer.clone(),
-            picker::MatchLocation {
-                anchor_range: location_match.anchor_range.clone(),
-                range: location_match.range.clone(),
-            },
-        ))
+        self.selected_location_match()
+            .map(LocationMatch::preview_update)
     }
 
     fn render_match(
@@ -1568,9 +1580,33 @@ mod tests {
         cx.run_until_parked();
 
         let popup = active_picker(&mut cx).expect("the supplied locations should open a picker");
-        cx.update(|_, cx| {
-            assert_eq!(popup.read(cx).picker.read(cx).delegate.all_matches.len(), 2);
+        cx.update(|window, cx| {
+            let picker = popup.read(cx).picker.clone();
+            picker.update(cx, |picker, cx| {
+                assert_eq!(picker.delegate.all_matches.len(), 2);
+                let second = picker
+                    .delegate
+                    .entries
+                    .iter()
+                    .position(|entry| matches!(entry, Entry::Match(1)))
+                    .expect("second result is selectable");
+                picker.set_selected_index(second, None, true, window, cx);
+                picker.delegate.pin_to_panel(window, cx);
+            });
         });
+        cx.run_until_parked();
+
+        let panel = visible_references_panel(&mut cx).expect("pinning opens the bottom panel");
+        assert_eq!(
+            cx.update(|_, cx| panel.read(cx).selected_line_number()),
+            Some(3)
+        );
+        cx.dispatch_action(menu::SelectPrevious);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|_, cx| panel.read(cx).selected_line_number()),
+            Some(2)
+        );
         cx.assert_editor_state(SOURCE);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
@@ -1665,11 +1701,11 @@ mod tests {
         query(&mut cx, Point::new(2, 9));
         let panel =
             visible_references_panel(&mut cx).expect("the references panel should be visible");
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             assert_eq!(panel.read(cx).tab_count(), 2);
             assert_eq!(panel.read(cx).active_tab_index(), Some(1));
             assert_eq!(panel.read(cx).result_count(), 3);
-            panel.update(cx, |panel, cx| panel.activate_tab(0, cx));
+            panel.update(cx, |panel, cx| panel.activate_tab(0, window, cx));
             assert_eq!(panel.read(cx).result_count(), 1);
         });
         assert_eq!(alpha_requests.load(Ordering::SeqCst), 1);
@@ -1685,15 +1721,15 @@ mod tests {
         });
 
         query(&mut cx, Point::new(1, 9));
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
             assert_eq!(panel.read(cx).tab_count(), 3);
             assert_eq!(panel.read(cx).active_tab_index(), Some(2));
             assert_eq!(panel.read(cx).result_count(), 0);
             assert!(!panel.read(cx).active_tab_is_pinned());
-            panel.update(cx, |panel, cx| panel.activate_tab(0, cx));
+            panel.update(cx, |panel, cx| panel.activate_tab(0, window, cx));
             assert_eq!(panel.read(cx).result_count(), 2);
             assert!(panel.read(cx).active_tab_is_pinned());
-            panel.update(cx, |panel, cx| panel.close_tab(2, cx));
+            panel.update(cx, |panel, cx| panel.close_tab(2, window, cx));
             assert_eq!(panel.read(cx).tab_count(), 2);
             assert_eq!(panel.read(cx).active_tab_index(), Some(0));
         });
