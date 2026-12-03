@@ -11,6 +11,12 @@ use util::{
 };
 use workspace::Workspace;
 
+mod document_symbols;
+mod text;
+
+pub(crate) use document_symbols::{DocumentSymbolMatch, search_document_symbols};
+pub(crate) use text::{TextMatch, search_text};
+
 const MAX_MATCHES: usize = 30;
 const MAX_RECENT_FILES: usize = 15;
 const SYMBOL_SEARCH_DELAY: Duration = Duration::from_millis(150);
