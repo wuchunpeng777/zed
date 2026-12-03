@@ -117,13 +117,16 @@ impl DotnetTree {
             let Some(root) = project.path.parent() else {
                 return false;
             };
-            if is_directory {
-                return path_starts_with(root, path) || path_starts_with(path, root);
-            }
-            if let Ok(relative) = path.strip_prefix(root) {
-                return project.shows_file(relative);
-            }
-            relative_path(&project.path, path).is_ok_and(|relative| project.shows_file(&relative))
+            (is_directory && path_starts_with(root, path)) || project.contains(path, is_directory)
+        })
+    }
+
+    pub(super) fn reaches_project_root(&self, path: &Path) -> bool {
+        self.projects.iter().any(|project| {
+            project
+                .path
+                .parent()
+                .is_some_and(|root| path_starts_with(root, path))
         })
     }
 
@@ -175,10 +178,46 @@ impl DotnetTreeProject {
         self.model.as_ref().is_ok_and(|model| model.legacy)
     }
 
-    fn shows_file(&self, relative: &Path) -> bool {
+    pub(super) fn relative_path(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.path.parent()?;
+        path.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .or_else(|_| relative_path(&self.path, path))
+            .ok()
+    }
+
+    pub(super) fn contains(&self, path: &Path, is_directory: bool) -> bool {
+        let Some(relative) = self.relative_path(path) else {
+            return false;
+        };
+        self.shows_item(&relative, is_directory)
+    }
+
+    pub(super) fn shows_item(&self, relative: &Path, is_directory: bool) -> bool {
         let under_root = is_within_project(relative);
         self.model.as_ref().map_or(under_root, |model| {
-            (under_root && !model.legacy) || model.includes_path(relative)
+            let explicitly_included = if is_directory {
+                model.includes_folder(relative)
+            } else {
+                model.includes_path(relative)
+            };
+            if explicitly_included {
+                return true;
+            }
+            if !under_root {
+                return false;
+            }
+            if model.legacy {
+                // A directory may contain items included by a glob even if there is no Folder item.
+                return is_directory;
+            }
+            let hidden_directory = relative
+                .parent()
+                .into_iter()
+                .chain(is_directory.then_some(relative))
+                .flat_map(Path::components)
+                .any(|component| component.as_os_str().to_string_lossy().starts_with('.'));
+            !hidden_directory && !model.removes_sdk_item(relative, is_directory)
         })
     }
 }
@@ -203,6 +242,35 @@ fn path_starts_with(path: &Path, base: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_solution_hides_output_and_removed_items() -> Result<()> {
+        let model = parse_project(
+            r#"
+            <Project Sdk="Microsoft.NET.Sdk">
+                <ItemGroup>
+                    <Compile Remove="UnityDlls/**" />
+                    <None Remove="UnityDlls/**" />
+                    <PackageReference Include="Example.Package" Version="1.0" />
+                </ItemGroup>
+            </Project>
+        "#,
+        )?;
+        assert_eq!(model.package_references, ["Example.Package"]);
+        let project = DotnetTreeProject {
+            name: "Game".into(),
+            key: String::new(),
+            path: "Game.csproj".into(),
+            model: Ok(model),
+        };
+        for path in ["bin", "obj", ".idea", "UnityDlls"] {
+            assert!(!project.shows_item(Path::new(path), true), "{path}");
+        }
+        assert!(!project.shows_item(Path::new("UnityDlls/Reference.cs"), false));
+        assert!(project.shows_item(Path::new("Scripts/Game.cs"), false));
+        assert!(project.shows_item(Path::new("NuGet.Config"), false));
+        Ok(())
+    }
 
     #[test]
     fn project_ownership_prefers_declarations_and_preserves_ambiguity() -> Result<()> {
@@ -260,10 +328,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn sdk_membership_ignores_windows_path_case() -> Result<()> {
-        let path = PathBuf::from("C:/game/Client/Client.csproj");
+    fn sdk_membership_matches_windows_worktree_paths() -> Result<()> {
+        let path = PathBuf::from(r"\\?\C:\game\Client\Client.csproj");
         let tree = DotnetTree {
-            target: path.clone(),
+            target: PathBuf::from(r"\\?\C:\game\Game.sln"),
             projects: vec![DotnetTreeProject {
                 key: path_key(&path),
                 name: "Client".into(),
@@ -271,6 +339,9 @@ mod tests {
                 model: Ok(parse_project(r#"<Project Sdk="Microsoft.NET.Sdk" />"#)?),
             }],
         };
+        assert!(tree.shows_path(Path::new("C:/GAME"), true));
+        assert!(tree.shows_path(Path::new("C:/GAME/Game.sln"), false));
+        assert!(tree.shows_path(Path::new("C:/GAME/CLIENT/Client.csproj"), false));
         assert!(tree.shows_path(Path::new("C:/GAME/CLIENT"), true));
         assert!(tree.shows_path(Path::new("C:/GAME/CLIENT/Source"), true));
         assert!(tree.shows_path(Path::new("C:/GAME/CLIENT/Source/Main.cs"), false));

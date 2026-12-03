@@ -17,6 +17,8 @@ use ui::{ListItem, ListItemSpacing};
 use workspace::{ModalView, Workspace};
 
 use crate::debugger_panel::DebugPanel;
+use crate::unity_attach::{self, UnityTarget};
+use util::ResultExt as _;
 
 #[derive(Debug, Clone)]
 pub(super) struct Candidate {
@@ -28,6 +30,7 @@ pub(super) struct Candidate {
 pub(crate) enum ModalIntent {
     ResolveProcessId(Option<oneshot::Sender<Option<i32>>>),
     AttachToProcess(ZedDebugConfig),
+    AttachToUnity(Option<Result<Vec<UnityTarget>, SharedString>>),
 }
 
 pub(crate) struct AttachModalDelegate {
@@ -45,13 +48,17 @@ impl AttachModalDelegate {
         intent: ModalIntent,
         candidates: Arc<[Candidate]>,
     ) -> Self {
+        let placeholder_text = match &intent {
+            ModalIntent::AttachToUnity(_) => "Select a Unity Editor or Player",
+            _ => "Select the process you want to attach the debugger to",
+        };
         Self {
             workspace,
             candidates,
             intent,
             selected_index: 0,
             matches: Vec::default(),
-            placeholder_text: Arc::from("Select the process you want to attach the debugger to"),
+            placeholder_text: Arc::from(placeholder_text),
         }
     }
 }
@@ -62,6 +69,55 @@ pub struct AttachModal {
 }
 
 impl AttachModal {
+    pub(crate) fn new_unity(
+        workspace: WeakEntity<Workspace>,
+        roots: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let discover = cx.background_spawn(async move { unity_attach::discover(roots) });
+        let result = Self::with_processes(
+            workspace,
+            Arc::new([]),
+            true,
+            ModalIntent::AttachToUnity(None),
+            window,
+            cx,
+        );
+        cx.spawn_in(window, async move |modal, cx| {
+            let targets = discover
+                .await
+                .map_err(|error| SharedString::from(error.to_string()));
+            modal.update_in(cx, |modal, window, cx| {
+                modal.picker.update(cx, |picker, cx| {
+                    picker.delegate.candidates = targets
+                        .as_ref()
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .map(|target| {
+                            let mut command =
+                                vec![target.name.clone(), target.endpoint.to_string()];
+                            if let Some(path) = &target.project_path {
+                                command.push(path.display().to_string());
+                            }
+                            Candidate {
+                                pid: target.pid,
+                                name: target.name.clone().into(),
+                                command,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .into();
+                    picker.delegate.intent = ModalIntent::AttachToUnity(Some(targets));
+                    picker.refresh(window, cx);
+                });
+            })
+        })
+        .detach();
+        result
+    }
+
     pub(crate) fn new(
         intent: ModalIntent,
         workspace: WeakEntity<Workspace>,
@@ -161,6 +217,17 @@ impl PickerDelegate for AttachModalDelegate {
         self.placeholder_text.clone()
     }
 
+    fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
+        Some(match &self.intent {
+            ModalIntent::AttachToUnity(None) => "Looking for Unity processes…".into(),
+            ModalIntent::AttachToUnity(Some(Err(error))) => error.clone(),
+            ModalIntent::AttachToUnity(Some(Ok(targets))) if targets.is_empty() => {
+                "No local Unity Editor or Player has an active script debugger".into()
+            }
+            _ => "No matches".into(),
+        })
+    }
+
     fn update_matches(
         &mut self,
         query: String,
@@ -218,13 +285,11 @@ impl PickerDelegate for AttachModalDelegate {
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let candidate = self
+        let candidate_index = self
             .matches
             .get(self.selected_index())
-            .and_then(|current_match| {
-                let ix = current_match.candidate_id;
-                self.candidates.get(ix)
-            });
+            .map(|current_match| current_match.candidate_id);
+        let candidate = candidate_index.and_then(|index| self.candidates.get(index));
 
         match &mut self.intent {
             ModalIntent::ResolveProcessId(sender) => {
@@ -291,6 +356,24 @@ impl PickerDelegate for AttachModalDelegate {
                 })
                 .detach();
             }
+            ModalIntent::AttachToUnity(targets) => {
+                let Some(target) = candidate_index
+                    .and_then(|index| targets.as_ref()?.as_ref().ok()?.get(index))
+                    .cloned()
+                else {
+                    return;
+                };
+                let workspace = self.workspace.clone();
+                cx.emit(DismissEvent);
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Err(error) = unity_attach::attach(workspace.clone(), target, cx).await {
+                        workspace
+                            .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                            .log_err();
+                    }
+                })
+                .detach();
+            }
         }
     }
 
@@ -303,7 +386,7 @@ impl PickerDelegate for AttachModalDelegate {
                     sender.send(None).ok();
                 }
             }
-            ModalIntent::AttachToProcess(_) => {}
+            ModalIntent::AttachToProcess(_) | ModalIntent::AttachToUnity(_) => {}
         }
 
         cx.emit(DismissEvent);
@@ -324,6 +407,8 @@ impl PickerDelegate for AttachModalDelegate {
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
+                .aria_role(gpui::Role::ListBoxOption)
+                .aria_label(format!("{} {}", candidate.name, candidate.pid))
                 .child(
                     v_flex()
                         .items_start()

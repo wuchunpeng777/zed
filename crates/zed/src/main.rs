@@ -74,8 +74,8 @@ use util::{
 };
 use uuid::Uuid;
 use workspace::{
-    AppState, MultiWorkspace, PathList, SerializedWorkspaceLocation, SessionWorkspace, Toast,
-    WorkspaceSettings, WorkspaceStore,
+    AppState, MultiWorkspace, PathList, ProjectFileOpener, SerializedWorkspaceLocation,
+    SessionWorkspace, Toast, WorkspaceSettings, WorkspaceStore,
     notifications::{NotificationId, NotifyResultExt},
     restore_multiworkspace,
 };
@@ -758,9 +758,19 @@ fn main() {
         project_bookmarks::init(cx);
         project_symbols::init(cx);
         project_panel::init(cx);
-        cx.set_global(title_bar::RightAccessory(
-            project_panel::render_dotnet_build_controls,
-        ));
+        cx.set_global(title_bar::RightAccessory(|workspace, window, cx| {
+            use ui::prelude::*;
+
+            let build = project_panel::render_dotnet_build_controls(workspace.clone(), window, cx);
+            let attach = debugger_ui::render_unity_attach(workspace, build.is_some(), cx);
+            (build.is_some() || attach.is_some()).then(|| {
+                h_flex()
+                    .gap_1()
+                    .children(build)
+                    .children(attach)
+                    .into_any_element()
+            })
+        }));
         cx.set_global(workspace::ProjectFileOpener {
             matches: project_panel::is_dotnet_path,
             open: project_panel::open_dotnet_path,
@@ -1057,8 +1067,15 @@ pub(crate) fn open_startup_request(
         let mut requested = cx
             .spawn({
                 let fs = app_state.fs.clone();
-                let db = cx.update(|cx| workspace::WorkspaceDb::global(cx));
-                async move |_| RequestedProject::new(fs.as_ref(), &db, &requested).await
+                let (db, project_file_opener) = cx.update(|cx| {
+                    (
+                        workspace::WorkspaceDb::global(cx),
+                        cx.try_global::<ProjectFileOpener>().copied(),
+                    )
+                });
+                async move |_| {
+                    RequestedProject::new(fs.as_ref(), &db, &requested, project_file_opener).await
+                }
             })
             .fuse();
         let requested = futures::select_biased! {
@@ -1249,12 +1266,21 @@ struct RequestedProject {
 }
 
 impl RequestedProject {
-    async fn new(fs: &dyn Fs, db: &workspace::WorkspaceDb, requested: &RequestedPaths) -> Self {
-        let paths = derive_paths_with_position(fs, &requested.paths)
-            .await
-            .into_iter()
-            .map(|path| path.path)
-            .collect::<Vec<_>>();
+    async fn new(
+        fs: &dyn Fs,
+        db: &workspace::WorkspaceDb,
+        requested: &RequestedPaths,
+        project_file_opener: Option<ProjectFileOpener>,
+    ) -> Self {
+        let mut paths = derive_paths_with_position(fs, &requested.paths).await;
+        if let Some(opener) = project_file_opener {
+            let unpositioned = paths
+                .iter_mut()
+                .filter(|path| path.row.is_none())
+                .map(|path| &mut path.path);
+            drop(opener.redirect(unpositioned, fs).await);
+        }
+        let paths = paths.into_iter().map(|path| path.path).collect::<Vec<_>>();
         let mut joins_restored_windows =
             requested.reuses_windows && !db.has_workspace_for_roots(&paths);
         for path in &paths {

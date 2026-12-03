@@ -21,6 +21,9 @@ mod dropdown_menus;
 mod new_process_modal;
 mod persistence;
 pub(crate) mod session;
+mod unity_attach;
+
+pub use unity_attach::render_unity_attach;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
@@ -109,6 +112,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    unity_attach::register_adapter(cx);
     workspace::FollowableViewRegistry::register::<DebugSession>(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _, _| {

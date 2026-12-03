@@ -111,6 +111,50 @@ struct VisibleEntriesForWorktree {
     index: OnceCell<HashSet<Arc<RelPath>>>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SolutionGroup {
+    Solution,
+    Project(PathBuf),
+    Dependencies(PathBuf),
+}
+
+enum SolutionRow {
+    Heading {
+        name: SharedString,
+        depth: usize,
+        icon: IconName,
+        group: Option<SolutionGroup>,
+        expanded: bool,
+        backing_file: Option<SelectedEntry>,
+    },
+    File {
+        index: usize,
+        selection: SelectedEntry,
+        depth: usize,
+        project: Arc<Path>,
+    },
+}
+
+impl SolutionRow {
+    fn selection(&self) -> Option<SelectedEntry> {
+        match self {
+            Self::Heading {
+                backing_file,
+                group,
+                ..
+            } if !matches!(group, Some(SolutionGroup::Dependencies(_))) => *backing_file,
+            Self::File { selection, .. } => Some(*selection),
+            _ => None,
+        }
+    }
+
+    fn depth(&self) -> usize {
+        match self {
+            Self::Heading { depth, .. } | Self::File { depth, .. } => *depth,
+        }
+    }
+}
+
 struct State {
     last_worktree_root_id: Option<ProjectEntryId>,
     /// Maps from leaf project entry ID to the currently selected ancestor.
@@ -118,6 +162,7 @@ struct State {
     /// project entries (and all non-leaf nodes are guaranteed to be directories).
     ancestors: HashMap<ProjectEntryId, FoldedAncestors>,
     visible_entries: Vec<VisibleEntriesForWorktree>,
+    solution_rows: Option<Vec<SolutionRow>>,
     /// Directories known to show no rows when expanded, from the same snapshot as
     /// `visible_entries`.
     empty_dir_ids: HashSet<ProjectEntryId>,
@@ -141,6 +186,7 @@ impl State {
             last_worktree_root_id: None,
             ancestors: Default::default(),
             visible_entries: Default::default(),
+            solution_rows: None,
             empty_dir_ids: Default::default(),
             max_width_item_index: None,
             edit_state: old.edit_state.clone(),
@@ -173,6 +219,8 @@ pub struct ProjectPanel {
     dotnet_tree: Option<Arc<DotnetTree>>,
     dotnet_load: Task<()>,
     show_solution: bool,
+    solution_group_toggles: HashSet<SolutionGroup>,
+    solution_selection_project: Option<(SelectedEntry, Arc<Path>)>,
     diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
     diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
     diagnostic_summary_update: Task<()>,
@@ -329,6 +377,7 @@ struct EditState {
     depth: usize,
     processing_filename: Option<Arc<RelPath>>,
     previously_focused: Option<SelectedEntry>,
+    solution_project: Option<Arc<Path>>,
     validation_state: ValidationState,
     temporarily_unfolded: Option<ProjectEntryId>,
 }
@@ -400,6 +449,7 @@ struct EntryDetails {
     is_private: bool,
     worktree_id: WorktreeId,
     canonical_path: Option<Arc<Path>>,
+    solution_project: Option<Arc<Path>>,
 }
 
 /// The glyph a row's diagnostic mark decorates, and the shape of that mark.
@@ -1128,6 +1178,8 @@ impl ProjectPanel {
                 dotnet_tree: None,
                 dotnet_load: Task::ready(()),
                 show_solution: true,
+                solution_group_toggles: HashSet::default(),
+                solution_selection_project: None,
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
                 diagnostic_summary_update: Task::ready(()),
@@ -1143,6 +1195,7 @@ impl ProjectPanel {
                     temporarily_unfolded_pending_state: None,
                     last_worktree_root_id: Default::default(),
                     visible_entries: Default::default(),
+                    solution_rows: None,
                     empty_dir_ids: Default::default(),
                     ancestors: Default::default(),
                     expanded_dir_ids: Default::default(),
@@ -1271,6 +1324,8 @@ impl ProjectPanel {
         if self.dotnet_target.as_ref() != Some(&target) {
             self.dotnet_tree = None;
             self.show_solution = true;
+            self.solution_group_toggles.clear();
+            self.solution_selection_project = None;
         }
         self.dotnet_target = Some(target.clone());
         let fs = self.fs.clone();
@@ -1393,6 +1448,7 @@ impl ProjectPanel {
                             }))
                             .on_click(cx.listener(move |panel, _, window, cx| {
                                 panel.show_solution = show_solution;
+                                panel.solution_selection_project = None;
                                 panel.update_visible_entries(None, false, false, window, cx);
                                 panel.focus_handle.focus(window, cx);
                                 cx.notify();
@@ -1401,6 +1457,100 @@ impl ProjectPanel {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_solution_heading(
+        &self,
+        index: usize,
+        row: &SolutionRow,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let SolutionRow::Heading {
+            name,
+            depth,
+            icon,
+            group,
+            expanded,
+            backing_file,
+        } = row
+        else {
+            return None;
+        };
+        let settings = ProjectPanelSettings::get_global(cx);
+        let selection = row.selection();
+        let element = ListItem::new(("solution-heading", index))
+            .indent_level(*depth)
+            .indent_step_size(px(settings.indent_size))
+            .spacing(match settings.entry_spacing {
+                ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
+                ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
+            })
+            .toggle(group.as_ref().map(|_| *expanded))
+            .always_show_disclosure_icon(true)
+            .toggle_state(selection.is_some_and(|selection| self.selection == Some(selection)))
+            .selectable(group.is_some())
+            .aria_role(gpui::Role::TreeItem)
+            .aria_label(name.clone())
+            .start_slot(Icon::new(*icon).size(IconSize::Small).color(Color::Muted))
+            .child(h_flex().h_6().child(Label::new(name.clone()).single_line()));
+        let element = if let Some(group) = group.clone() {
+            let disclosure_group = group.clone();
+            element
+                .on_toggle(cx.listener(move |panel, _, window, cx| {
+                    cx.stop_propagation();
+                    panel.toggle_solution_group(&disclosure_group, window, cx);
+                }))
+                .on_click(
+                    cx.listener(move |panel, event: &gpui::ClickEvent, window, cx| {
+                        if event.is_right_click() {
+                            return;
+                        }
+                        if let Some(selection) = selection {
+                            panel.selection = Some(selection);
+                            panel.solution_selection_project = None;
+                            panel.marked_entries.clear();
+                        }
+                        panel.focus_handle.focus(window, cx);
+                        if selection.is_none() || event.click_count() > 1 {
+                            panel.toggle_solution_group(&group, window, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }),
+                )
+        } else {
+            element
+        };
+        let element = if let Some(backing_file) = *backing_file {
+            element.on_secondary_mouse_down(cx.listener(
+                move |panel, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    panel.marked_entries.clear();
+                    panel.solution_selection_project = None;
+                    panel.deploy_context_menu(
+                        ContextMenuPlacement::AtMouse(event.position),
+                        backing_file.entry_id,
+                        window,
+                        cx,
+                    );
+                },
+            ))
+        } else {
+            element
+        };
+        Some(div().pl_4().child(element).into_any_element())
+    }
+
+    fn toggle_solution_group(
+        &mut self,
+        group: &SolutionGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.solution_group_toggles.remove(group) {
+            self.solution_group_toggles.insert(group.clone());
+        }
+        self.update_visible_entries(None, false, false, window, cx);
     }
 
     fn update_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -1554,7 +1704,10 @@ impl ProjectPanel {
             let build = local_path.as_ref().and_then(|path| {
                 let tree = self.dotnet_tree.as_ref()?;
                 let (target, legacy) = tree.build_target();
-                if path == target || path == tree.root_folder() {
+                let path_key = crate::dotnet_project::path_key(path);
+                if path_key == crate::dotnet_project::path_key(target)
+                    || path_key == crate::dotnet_project::path_key(tree.root_folder())
+                {
                     Some((target.to_path_buf(), legacy))
                 } else {
                     let project = tree.project(path)?;
@@ -1569,16 +1722,23 @@ impl ProjectPanel {
             let include = local_path
                 .filter(|path| !is_read_only && !is_dotnet_path(path))
                 .and_then(|path| {
-                    let owner = self.dotnet_tree.as_ref()?.project_for_path(&path, is_dir)?;
-                    let relative = path.strip_prefix(owner.path.parent()?).ok()?;
+                    let tree = self.dotnet_tree.as_ref()?;
+                    let owner = self
+                        .selected_solution_project()
+                        .and_then(|project| tree.project(project))
+                        .or_else(|| tree.project_for_path(&path, is_dir))?;
+                    let relative = owner.relative_path(&path)?;
                     let model = owner.model.as_ref().ok()?;
                     let included = if is_dir {
-                        model.includes_folder(relative)
+                        model.includes_folder(&relative)
                     } else {
-                        model.includes_path(relative)
+                        model.includes_path(&relative)
                     };
-                    (!included && model.legacy && !relative.as_os_str().is_empty())
-                        .then(|| (owner.path.clone(), path))
+                    (!included
+                        && model.legacy
+                        && !relative.as_os_str().is_empty()
+                        && !relative.starts_with(".."))
+                    .then(|| (owner.path.clone(), path))
                 });
             let workspace = self.workspace.clone();
             let project_handle = self.project.clone();
@@ -2036,6 +2196,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.set_selected_solution_group_expanded(true, window, cx) {
+            return;
+        }
         if let Some((worktree, entry)) = self.selected_entry(cx) {
             if let Some(folded_ancestors) = self.state.ancestors.get_mut(&entry.id)
                 && folded_ancestors.current_ancestor_depth > 0
@@ -2077,6 +2240,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.set_selected_solution_group_expanded(false, window, cx) {
+            return;
+        }
         let Some((worktree, entry)) = self.selected_entry_handle(cx) else {
             return;
         };
@@ -2451,6 +2617,9 @@ impl ProjectPanel {
             });
             return;
         }
+        if self.move_solution_selection(false, false, window, cx) {
+            return;
+        }
         if let Some(previous_selection) = self.selection {
             let (mut worktree_ix, mut entry_ix, _) = self
                 .index_for_selection(previous_selection)
@@ -2790,7 +2959,11 @@ impl ProjectPanel {
                 let worktree = worktree.read(cx);
                 let path = worktree.absolutize(&new_project_path.path);
                 let target = if let Some(tree) = &self.dotnet_tree {
-                    tree.project_for_path(&path, is_dir)
+                    edit_state
+                        .solution_project
+                        .as_deref()
+                        .and_then(|path| tree.project(path))
+                        .or_else(|| tree.project_for_path(&path, is_dir))
                         .filter(|owner| owner.legacy())
                         .map(|owner| CreationTarget::Project(owner.path.clone()))
                 } else {
@@ -3174,6 +3347,27 @@ impl ProjectPanel {
         };
 
         self.marked_entries.clear();
+        let solution_project = if let Some(tree) = &self.dotnet_tree
+            && self.show_solution
+        {
+            let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx);
+            let owner = worktree.as_ref().and_then(|worktree| {
+                let worktree = worktree.read(cx);
+                let entry = worktree.entry_for_id(entry_id)?;
+                let path = worktree.absolutize(&entry.path);
+                self.selected_solution_project()
+                    .and_then(|path| tree.project(path))
+                    .or_else(|| tree.project_for_path(&path, entry.is_dir()))
+            });
+            self.solution_group_toggles.remove(&SolutionGroup::Solution);
+            owner.map(|owner| {
+                self.solution_group_toggles
+                    .remove(&SolutionGroup::Project(owner.path.clone()));
+                Arc::from(owner.path.as_path())
+            })
+        } else {
+            None
+        };
         self.state.edit_state = Some(EditState {
             worktree_id,
             entry_id: directory_id,
@@ -3182,6 +3376,7 @@ impl ProjectPanel {
             file_template,
             processing_filename: None,
             previously_focused: self.selection,
+            solution_project,
             depth: 0,
             validation_state: ValidationState::None,
             temporarily_unfolded: (new_entry_id != entry_id).then_some(new_entry_id),
@@ -3252,6 +3447,7 @@ impl ProjectPanel {
                     file_template: None,
                     processing_filename: None,
                     previously_focused: None,
+                    solution_project: None,
                     depth: 0,
                     validation_state: ValidationState::None,
                     temporarily_unfolded: None,
@@ -3877,7 +4073,7 @@ impl ProjectPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, _, index)) = self.selection.and_then(|s| self.index_for_selection(s)) {
+        if let Some(index) = self.selected_display_index() {
             self.scroll_handle
                 .scroll_to_item_strict(index, ScrollStrategy::Center);
             cx.notify();
@@ -3885,7 +4081,7 @@ impl ProjectPanel {
     }
 
     fn scroll_cursor_top(&mut self, _: &ScrollCursorTop, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, _, index)) = self.selection.and_then(|s| self.index_for_selection(s)) {
+        if let Some(index) = self.selected_display_index() {
             self.scroll_handle
                 .scroll_to_item_strict(index, ScrollStrategy::Top);
             cx.notify();
@@ -3898,7 +4094,7 @@ impl ProjectPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((_, _, index)) = self.selection.and_then(|s| self.index_for_selection(s)) {
+        if let Some(index) = self.selected_display_index() {
             self.scroll_handle
                 .scroll_to_item_strict(index, ScrollStrategy::Bottom);
             cx.notify();
@@ -3918,6 +4114,9 @@ impl ProjectPanel {
                     cx,
                 );
             });
+            return;
+        }
+        if self.move_solution_selection(true, false, window, cx) {
             return;
         }
         if let Some(previous_selection) = self.selection {
@@ -4189,6 +4388,9 @@ impl ProjectPanel {
     }
 
     fn select_first(&mut self, _: &SelectFirst, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_solution_selection(true, true, window, cx) {
+            return;
+        }
         if let Some(VisibleEntriesForWorktree {
             worktree_id,
             entries,
@@ -4209,7 +4411,10 @@ impl ProjectPanel {
         }
     }
 
-    fn select_last(&mut self, _: &SelectLast, _: &mut Window, cx: &mut Context<Self>) {
+    fn select_last(&mut self, _: &SelectLast, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_solution_selection(false, true, window, cx) {
+            return;
+        }
         if let Some(VisibleEntriesForWorktree {
             worktree_id,
             entries,
@@ -4233,14 +4438,119 @@ impl ProjectPanel {
     }
 
     fn autoscroll(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, _, index)) = self.selection.and_then(|s| self.index_for_selection(s)) {
+        if let Some(index) = self.selected_display_index() {
             self.scroll_handle.scroll_to_item_with_offset(
                 index,
                 ScrollStrategy::Center,
-                self.sticky_items_count,
+                if self.state.solution_rows.is_some() {
+                    0
+                } else {
+                    self.sticky_items_count
+                },
             );
             cx.notify();
         }
+    }
+
+    fn selected_solution_project(&self) -> Option<&Path> {
+        let (selection, project) = self.solution_selection_project.as_ref()?;
+        (self.selection == Some(*selection)).then_some(project.as_ref())
+    }
+
+    fn solution_row_index(&self, rows: &[SolutionRow], selection: SelectedEntry) -> Option<usize> {
+        let project = self.selected_solution_project();
+        project
+            .and_then(|project| {
+                rows.iter().position(|row| {
+                    matches!(row,
+                        SolutionRow::File { selection: candidate, project: candidate_project, .. }
+                            if *candidate == selection && candidate_project.as_ref() == project
+                    )
+                })
+            })
+            .or_else(|| {
+                rows.iter()
+                    .position(|row| row.selection() == Some(selection))
+            })
+    }
+
+    fn selected_display_index(&self) -> Option<usize> {
+        let selection = self.selection?;
+        if let Some(rows) = &self.state.solution_rows {
+            self.solution_row_index(rows, selection)
+        } else {
+            self.index_for_selection(selection)
+                .map(|(_, _, index)| index)
+        }
+    }
+
+    fn move_solution_selection(
+        &mut self,
+        forward: bool,
+        from_edge: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(rows) = &self.state.solution_rows else {
+            return false;
+        };
+        let previous = self.selection;
+        let index = (!from_edge)
+            .then(|| previous.and_then(|selection| self.solution_row_index(rows, selection)))
+            .flatten();
+        let row = if forward {
+            rows.iter()
+                .skip(index.map_or(0, |index| index + 1))
+                .find(|row| row.selection().is_some())
+        } else {
+            rows.iter()
+                .take(index.unwrap_or(rows.len()))
+                .rev()
+                .find(|row| row.selection().is_some())
+        };
+        if let Some(row) = row
+            && let Some(selection) = row.selection()
+        {
+            self.solution_selection_project = match row {
+                SolutionRow::File { project, .. } => Some((selection, project.clone())),
+                _ => None,
+            };
+            self.selection = Some(selection);
+            if window.modifiers().shift
+                && let Some(previous) = previous
+            {
+                self.extend_marked_entries(previous, selection);
+            }
+            self.autoscroll(cx);
+            cx.notify();
+        }
+        true
+    }
+
+    fn set_selected_solution_group_expanded(
+        &mut self,
+        should_expand: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(SolutionRow::Heading {
+            group: Some(group),
+            expanded,
+            ..
+        }) = self.state.solution_rows.as_ref().and_then(|rows| {
+            self.selected_display_index()
+                .and_then(|index| rows.get(index))
+        })
+        else {
+            return false;
+        };
+        if *expanded != should_expand {
+            let group = group.clone();
+            self.toggle_solution_group(&group, window, cx);
+        } else if should_expand {
+            self.move_solution_selection(true, false, window, cx);
+        }
+        true
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
@@ -5295,11 +5605,12 @@ impl ProjectPanel {
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
         let solution = self.dotnet_tree.clone().filter(|_| self.show_solution);
+        let solution_group_toggles = self.solution_group_toggles.clone();
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
-                    for (worktree_snapshot, is_local) in visible_worktrees {
+                    for (worktree_snapshot, is_local) in &visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
 
                         let mut new_entry_parent_id = None;
@@ -5334,7 +5645,15 @@ impl ProjectPanel {
                                 }
                                 continue;
                             }
-                            if hide_root && Some(entry.entry) == worktree_snapshot.root_entry() {
+                            let reaches_project_root = entry.is_dir()
+                                && solution.as_ref().is_some_and(|tree| {
+                                    let path = worktree_snapshot.absolutize(&entry.path);
+                                    tree.reaches_project_root(&path)
+                                });
+                            if hide_root
+                                && solution.is_none()
+                                && Some(entry.entry) == worktree_snapshot.root_entry()
+                            {
                                 if new_entry_parent_id == Some(entry.id) {
                                     visible_worktree_entries.push(Self::create_new_git_entry(
                                         entry.entry,
@@ -5348,7 +5667,8 @@ impl ProjectPanel {
                             }
                             if auto_collapse_dirs && entry.kind.is_dir() {
                                 auto_folded_ancestors.push(entry.id);
-                                if !new_state.is_unfolded(&entry.id)
+                                if !reaches_project_root
+                                    && !new_state.is_unfolded(&entry.id)
                                     && let Some(root_path) = worktree_snapshot.root_entry()
                                 {
                                     let mut child_entries = worktree_snapshot
@@ -5417,7 +5737,7 @@ impl ProjectPanel {
                             if is_entry_shown(&entry, hide_gitignore, hide_hidden) {
                                 // A remote host sends a directory it has not loaded yet as `Dir`,
                                 // so only a local one counts.
-                                let is_loaded = is_local && entry.kind == EntryKind::Dir;
+                                let is_loaded = *is_local && entry.kind == EntryKind::Dir;
                                 // A missing chevron reads as "empty", so a directory keeps it until
                                 // it is loaded.
                                 if is_loaded
@@ -5525,7 +5845,8 @@ impl ProjectPanel {
                                     }
                                 };
 
-                            if expanded_dir_ids.binary_search(&entry.id).is_err()
+                            if !reaches_project_root
+                                && expanded_dir_ids.binary_search(&entry.id).is_err()
                                 && entry_iter.advance_to_sibling()
                             {
                                 continue;
@@ -5563,6 +5884,20 @@ impl ProjectPanel {
                         if let Some(index) = index {
                             new_state.max_width_item_index = Some(visited_worktrees_length + index);
                         }
+                    }
+                    if let Some(solution) = &solution {
+                        let (rows, widest_row) = Self::solution_rows(
+                            solution,
+                            &new_state.visible_entries,
+                            &visible_worktrees,
+                            &solution_group_toggles,
+                            new_state
+                                .edit_state
+                                .as_ref()
+                                .and_then(|edit| edit.solution_project.as_deref()),
+                        );
+                        new_state.solution_rows = Some(rows);
+                        new_state.max_width_item_index = widest_row;
                     }
                     new_state
                 })
@@ -5610,6 +5945,198 @@ impl ProjectPanel {
                 || self.update_visible_entries_task.focus_filename_editor,
             autoscroll: autoscroll || self.update_visible_entries_task.autoscroll,
         };
+    }
+
+    fn solution_rows(
+        tree: &DotnetTree,
+        visible_entries: &[VisibleEntriesForWorktree],
+        worktrees: &[(worktree::Snapshot, bool)],
+        toggled: &HashSet<SolutionGroup>,
+        new_entry_project: Option<&Path>,
+    ) -> (Vec<SolutionRow>, Option<usize>) {
+        use crate::dotnet_project::path_key;
+
+        let files = visible_entries
+            .iter()
+            .zip(worktrees)
+            .flat_map(|(visible, (snapshot, _))| {
+                let paths = visible.index.get_or_init(|| {
+                    visible
+                        .entries
+                        .iter()
+                        .map(|entry| entry.path.clone())
+                        .collect()
+                });
+                visible.entries.iter().map(move |entry| {
+                    (
+                        SelectedEntry {
+                            worktree_id: visible.worktree_id,
+                            entry_id: entry.id,
+                        },
+                        snapshot.absolutize(&entry.path),
+                        entry,
+                        paths,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let backing_files = files
+            .iter()
+            .filter(|(_, path, entry, _)| entry.is_file() && is_dotnet_path(path))
+            .map(|(selection, path, _, _)| (path_key(path), *selection))
+            .collect::<HashMap<_, _>>();
+        let mut rows = Vec::new();
+        let show_solution_root = dotnet_tree::is_solution_file(&tree.target);
+        if show_solution_root {
+            let count = tree.projects.len();
+            let name = tree
+                .target
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let noun = if count == 1 { "project" } else { "projects" };
+            let group = SolutionGroup::Solution;
+            let expanded = !toggled.contains(&group);
+            rows.push(SolutionRow::Heading {
+                name: format!("{name} · {count} {noun}").into(),
+                depth: 0,
+                icon: IconName::FileTree,
+                group: Some(group),
+                expanded,
+                backing_file: backing_files.get(&path_key(&tree.target)).copied(),
+            });
+            if !expanded {
+                return (rows, Some(0));
+            }
+        }
+        let project_depth = usize::from(show_solution_root);
+        let mut rendered_new_entry = false;
+        for project in &tree.projects {
+            let project_path: Arc<Path> = Arc::from(project.path.as_path());
+            let group = SolutionGroup::Project(project.path.clone());
+            let expanded = !toggled.contains(&group);
+            let backing_file = backing_files.get(&path_key(&project.path)).copied();
+            rows.push(SolutionRow::Heading {
+                name: project.name.clone().into(),
+                depth: project_depth,
+                icon: IconName::FileCode,
+                group: Some(group),
+                expanded,
+                backing_file,
+            });
+            if !expanded {
+                continue;
+            }
+
+            let group = SolutionGroup::Dependencies(project.path.clone());
+            let expanded = toggled.contains(&group);
+            rows.push(SolutionRow::Heading {
+                name: "Dependencies".into(),
+                depth: project_depth + 1,
+                icon: IconName::Blocks,
+                group: Some(group),
+                expanded,
+                backing_file,
+            });
+            if expanded && let Ok(model) = &project.model {
+                for (references, icon) in [
+                    (&model.references, IconName::FileCode),
+                    (&model.package_references, IconName::Box),
+                    (&model.assembly_references, IconName::Binary),
+                ] {
+                    rows.extend(references.iter().map(|name| SolutionRow::Heading {
+                        name: name.as_str().into(),
+                        depth: project_depth + 2,
+                        icon,
+                        group: None,
+                        expanded: false,
+                        backing_file: None,
+                    }));
+                }
+            }
+
+            let mut seen = HashSet::new();
+            let mut legacy_directories = HashSet::new();
+            if project.legacy() {
+                for (snapshot, _) in worktrees {
+                    for entry in snapshot.files(true, 0) {
+                        let path = snapshot.absolutize(&entry.path);
+                        if project.contains(&path, false) {
+                            legacy_directories.extend(path.ancestors().skip(1).map(path_key));
+                        }
+                    }
+                }
+            }
+            for (index, (selection, path, entry, paths)) in files.iter().enumerate() {
+                if entry.is_file()
+                    && (is_dotnet_path(path)
+                        || path.file_name().is_some_and(|name| {
+                            let name = name.to_string_lossy().to_ascii_lowercase();
+                            name.ends_with(".csproj.user")
+                                || name.ends_with(".sln.dotsettings.user")
+                        }))
+                {
+                    continue;
+                }
+                let Some(relative) = project.relative_path(path) else {
+                    continue;
+                };
+                let is_new_entry = entry.id == NEW_ENTRY_ID;
+                if relative.as_os_str().is_empty() || !seen.insert(path_key(path)) {
+                    continue;
+                }
+                if is_new_entry {
+                    if rendered_new_entry
+                        || relative.starts_with("..")
+                        || new_entry_project.is_some_and(|selected| selected != project.path)
+                    {
+                        continue;
+                    }
+                    rendered_new_entry = true;
+                } else if !project.shows_item(&relative, entry.is_dir()) {
+                    continue;
+                } else if entry.kind == EntryKind::Dir
+                    && let Ok(model) = &project.model
+                    && model.legacy
+                    && !model.includes_folder(&relative)
+                    && !legacy_directories.contains(&path_key(path))
+                {
+                    continue;
+                }
+                let depth = entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .take(relative.components().count().saturating_sub(1))
+                    .filter(|ancestor| paths.contains(*ancestor))
+                    .count();
+                rows.push(SolutionRow::File {
+                    index,
+                    selection: *selection,
+                    depth: project_depth + 1 + depth,
+                    project: project_path.clone(),
+                });
+            }
+        }
+        let widest_row = rows
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, row)| match row {
+                SolutionRow::Heading { name, depth, .. } => {
+                    item_width_estimate(*depth, name.chars().count(), false)
+                }
+                SolutionRow::File { index, depth, .. } => {
+                    files.get(*index).map_or(0, |(_, _, entry, _)| {
+                        let name_chars = entry
+                            .path
+                            .file_name()
+                            .map_or(0, |name| name.chars().count());
+                        item_width_estimate(*depth, name_chars, entry.canonical_path.is_some())
+                    })
+                }
+            })
+            .map(|(index, _)| index);
+        (rows, widest_row)
     }
 
     fn preload_initial_entry_icons(&self, window: &Window, cx: &mut Context<Self>) {
@@ -6802,6 +7329,8 @@ impl ProjectPanel {
         const GROUP_NAME: &str = "project_entry";
 
         let kind = details.kind;
+        let solution_project_for_click = details.solution_project.clone();
+        let solution_project_for_menu = details.solution_project.clone();
         let is_sticky = details.sticky.is_some();
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
@@ -7203,32 +7732,46 @@ impl ProjectPanel {
                     }
                     cx.stop_propagation();
 
+                    let previous_display_index = event.modifiers().shift.then(|| project_panel.selected_display_index()).flatten();
+                    if let Some(project) = &solution_project_for_click {
+                        project_panel.solution_selection_project = Some((selection, project.clone()));
+                    }
+
                     if let Some(selection) =
                         project_panel.selection.filter(|_| event.modifiers().shift)
                     {
-                        let current_selection = project_panel.index_for_selection(selection);
                         let clicked_entry = SelectedEntry {
                             entry_id,
                             worktree_id,
                         };
-                        let target_selection = project_panel.index_for_selection(clicked_entry);
-                        if let Some(((_, _, source_index), (_, _, target_index))) =
-                            current_selection.zip(target_selection)
-                        {
+                        let source_index = previous_display_index;
+                        let target_index = if let Some(rows) = &project_panel.state.solution_rows {
+                            rows.iter().position(|row| matches!(row,
+                                SolutionRow::File { selection, project, .. }
+                                    if *selection == clicked_entry && solution_project_for_click.as_ref() == Some(project)
+                            ))
+                        } else {
+                            project_panel.index_for_selection(clicked_entry).map(|(_, _, index)| index)
+                        };
+                        if let Some((source_index, target_index)) = source_index.zip(target_index) {
                             let range_start = source_index.min(target_index);
                             let range_end = source_index.max(target_index) + 1;
                             let mut new_selections = Vec::new();
-                            project_panel.for_each_visible_entry(
-                                range_start..range_end,
-                                window,
-                                cx,
-                                &mut |entry_id, details, _, _| {
-                                    new_selections.push(SelectedEntry {
-                                        entry_id,
-                                        worktree_id: details.worktree_id,
-                                    });
-                                },
-                            );
+                            if let Some(rows) = &project_panel.state.solution_rows {
+                                new_selections.extend(rows[range_start..range_end].iter().filter_map(|row| {
+                                    if let SolutionRow::File { selection, .. } = row { Some(*selection) } else { None }
+                                }));
+                            } else {
+                                project_panel.for_each_visible_entry(
+                                    range_start..range_end, window, cx,
+                                    &mut |entry_id, details, _, _| {
+                                        new_selections.push(SelectedEntry {
+                                            entry_id,
+                                            worktree_id: details.worktree_id,
+                                        });
+                                    },
+                                );
+                            }
 
                             for new_selection in &new_selections {
                                 if !project_panel.marked_entries.contains(new_selection) {
@@ -7534,6 +8077,9 @@ impl ProjectPanel {
                             // entries are unmarked.
                             if !this.marked_entries.contains(&selection) {
                                 this.marked_entries.clear();
+                            }
+                            if let Some(project) = &solution_project_for_menu {
+                                this.solution_selection_project = Some((selection, project.clone()));
                             }
                             this.deploy_context_menu(
                                 ContextMenuPlacement::AtMouse(event.position),
@@ -7941,6 +8487,7 @@ impl ProjectPanel {
             is_private: entry.is_private,
             worktree_id,
             canonical_path: entry.canonical_path.clone(),
+            solution_project: None,
         }
     }
 
@@ -8004,6 +8551,22 @@ impl ProjectPanel {
             return Ok(());
         }
 
+        if self.show_solution
+            && let Some(tree) = &self.dotnet_tree
+            && let Some(entry) = worktree.entry_for_id(entry_id)
+        {
+            let path = worktree.absolutize(&entry.path);
+            let owner = self
+                .selected_solution_project()
+                .and_then(|path| tree.project(path))
+                .filter(|owner| owner.contains(&path, entry.is_dir()))
+                .or_else(|| tree.project_for_path(&path, entry.is_dir()));
+            if let Some(owner) = owner {
+                self.solution_group_toggles.remove(&SolutionGroup::Solution);
+                self.solution_group_toggles
+                    .remove(&SolutionGroup::Project(owner.path.clone()));
+            }
+        }
         self.expand_entry(worktree_id, entry_id, cx);
         self.update_visible_entries(Some((worktree_id, entry_id)), false, true, window, cx);
         self.marked_entries.clear();
@@ -8255,7 +8818,8 @@ impl Render for ProjectPanel {
             self.clear_drag_state(cx);
         }
 
-        let has_worktree = !self.state.visible_entries.is_empty();
+        let solution_rows = self.state.solution_rows.as_ref();
+        let has_worktree = !self.state.visible_entries.is_empty() || solution_rows.is_some();
         let dotnet_toolbar = self.render_dotnet_view_switcher(cx);
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
@@ -8263,7 +8827,7 @@ impl Render for ProjectPanel {
         let show_indent_guides = panel_settings.indent_guides.show == ShowIndentGuides::Always;
         let horizontal_scroll = panel_settings.scrollbar.horizontal_scroll;
         let show_sticky_entries = {
-            if panel_settings.sticky_scroll {
+            if panel_settings.sticky_scroll && solution_rows.is_none() {
                 let is_scrollable = self.scroll_handle.is_scrollable();
                 let is_scrolled = self.scroll_handle.offset().y < px(0.);
                 is_scrollable && is_scrolled
@@ -8284,12 +8848,16 @@ impl Render for ProjectPanel {
         let is_local = project.is_local();
 
         if has_worktree {
-            let item_count = self
-                .state
-                .visible_entries
-                .iter()
-                .map(|worktree| worktree.entries.len())
-                .sum();
+            let item_count = solution_rows.map_or_else(
+                || {
+                    self.state
+                        .visible_entries
+                        .iter()
+                        .map(|worktree| worktree.entries.len())
+                        .sum()
+                },
+                Vec::len,
+            );
 
             fn handle_drag_move<T: 'static>(
                 this: &mut ProjectPanel,
@@ -8461,18 +9029,82 @@ impl Render for ProjectPanel {
                                     let mut items = Vec::with_capacity(this.rendered_entries_len);
                                     let marked_selections: Arc<[SelectedEntry]> =
                                         Arc::from(this.marked_entries.clone());
+                                    if let Some(rows) = &this.state.solution_rows {
+                                        for display_index in range {
+                                            let Some(row) = rows.get(display_index) else {
+                                                break;
+                                            };
+                                            match row {
+                                                SolutionRow::Heading { .. } => {
+                                                    items.extend(this.render_solution_heading(
+                                                        display_index,
+                                                        row,
+                                                        cx,
+                                                    ));
+                                                }
+                                                SolutionRow::File {
+                                                    index,
+                                                    depth,
+                                                    project,
+                                                    ..
+                                                } => {
+                                                    this.for_each_visible_entry(
+                                                        *index..(*index + 1),
+                                                        window,
+                                                        cx,
+                                                        &mut |id, mut details, window, cx| {
+                                                            details.depth = *depth;
+                                                            details.solution_project =
+                                                                Some(project.clone());
+                                                            if details.is_editing
+                                                                && this.selected_display_index()
+                                                                    != Some(display_index)
+                                                            {
+                                                                details.is_editing = false;
+                                                            }
+                                                            items.push(
+                                                                div()
+                                                                    .id((
+                                                                        "solution-file",
+                                                                        display_index,
+                                                                    ))
+                                                                    .role(gpui::Role::TreeItem)
+                                                                    .aria_label(
+                                                                        details.filename.clone(),
+                                                                    )
+                                                                    .child(this.render_entry(
+                                                                        id,
+                                                                        details,
+                                                                        Arc::clone(
+                                                                            &marked_selections,
+                                                                        ),
+                                                                        window,
+                                                                        cx,
+                                                                    ))
+                                                                    .into_any_element(),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        return items;
+                                    }
                                     this.for_each_visible_entry(
                                         range,
                                         window,
                                         cx,
                                         &mut |id, details, window, cx| {
-                                            items.push(this.render_entry(
-                                                id,
-                                                details,
-                                                Arc::clone(&marked_selections),
-                                                window,
-                                                cx,
-                                            ));
+                                            items.push(
+                                                this.render_entry(
+                                                    id,
+                                                    details,
+                                                    Arc::clone(&marked_selections),
+                                                    window,
+                                                    cx,
+                                                )
+                                                .into_any_element(),
+                                            );
                                         },
                                     );
                                     items
@@ -8487,6 +9119,14 @@ impl Render for ProjectPanel {
                                     .with_compute_indents_fn(
                                         cx.entity(),
                                         |this, range, window, cx| {
+                                            if let Some(rows) = &this.state.solution_rows {
+                                                return rows
+                                                    .get(range)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .map(SolutionRow::depth)
+                                                    .collect();
+                                            }
                                             let mut items =
                                                 SmallVec::with_capacity(range.end - range.start);
                                             this.iter_visible_entries(
@@ -8512,8 +9152,20 @@ impl Render for ProjectPanel {
                                             if window.modifiers().secondary(cx) {
                                                 let ix = active_indent_guide.offset.y;
                                                 let Some((target_entry, worktree)) = maybe!({
+                                                    let index = if let Some(rows) =
+                                                        &this.state.solution_rows
+                                                    {
+                                                        match rows.get(ix)? {
+                                                            SolutionRow::File { index, .. } => {
+                                                                *index
+                                                            }
+                                                            _ => return None,
+                                                        }
+                                                    } else {
+                                                        ix
+                                                    };
                                                     let (worktree_id, entry) =
-                                                        this.entry_at_index(ix)?;
+                                                        this.entry_at_index(index)?;
                                                     let worktree = this
                                                         .project
                                                         .read(cx)

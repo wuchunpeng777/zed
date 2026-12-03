@@ -417,6 +417,7 @@ impl NewProcessModal {
                             ModalIntent::ResolveProcessId(_) => {
                                 debug_panic!("Attach picker attempted to update config when in resolve Process ID mode");
                             }
+                            ModalIntent::AttachToUnity(_) => {}
                         }
                     })
                 });

@@ -347,6 +347,16 @@ impl Inventory {
         self.last_scheduled_scenarios.front()
     }
 
+    pub fn configured_debug_scenarios(
+        &self,
+        worktree: Option<WorktreeId>,
+    ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugScenario)> {
+        worktree
+            .into_iter()
+            .flat_map(|worktree| self.worktree_scenarios_from_settings(worktree))
+            .chain(self.global_debug_scenarios_from_settings())
+    }
+
     pub fn list_debug_scenarios(
         &self,
         task_contexts: &TaskContexts,
@@ -358,18 +368,15 @@ impl Inventory {
         Vec<(DebugScenario, DebugScenarioContext)>,
         Vec<(TaskSourceKind, DebugScenario)>,
     )> {
-        let mut scenarios = Vec::new();
-
-        if let Some(worktree_id) = task_contexts
+        let worktree_id = task_contexts
             .active_worktree_context
             .iter()
             .chain(task_contexts.other_worktree_contexts.iter())
             .map(|context| context.0)
-            .next()
-        {
-            scenarios.extend(self.worktree_scenarios_from_settings(worktree_id));
-        }
-        scenarios.extend(self.global_debug_scenarios_from_settings());
+            .next();
+        let mut scenarios = self
+            .configured_debug_scenarios(worktree_id)
+            .collect::<Vec<_>>();
 
         let last_scheduled_scenarios = self.last_scheduled_scenarios.iter().cloned().collect();
 

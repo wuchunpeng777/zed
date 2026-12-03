@@ -10,6 +10,7 @@ use quick_xml::{
     escape::escape,
     events::{BytesStart, Event},
 };
+use util::paths::SanitizedPath;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SolutionProject {
@@ -102,6 +103,7 @@ pub(crate) struct DotnetProject {
     pub(crate) legacy: bool,
     pub(crate) references: Vec<String>,
     pub(crate) assembly_references: Vec<String>,
+    pub(crate) package_references: Vec<String>,
     included_directories: HashSet<String>,
     literal_items: HashSet<(bool, String)>,
     item_rules: Vec<ItemRule>,
@@ -185,6 +187,38 @@ impl DotnetProject {
             || self.includes_item(project_relative_path, true)
     }
 
+    pub(super) fn removes_sdk_item(&self, relative: &Path, is_directory: bool) -> bool {
+        let path = normalize_item_path(&relative.to_string_lossy());
+        let key = path_match_key(path.clone());
+        let item_kind = default_file_item(relative);
+        let default_excluded = path.split('/').next().is_some_and(|component| {
+            matches!(component.to_ascii_lowercase().as_str(), "bin" | "obj")
+        });
+        if is_directory {
+            let directory = format!("{path}/");
+            return default_excluded
+                || self.item_rules.iter().any(|rule| {
+                    rule.kind == "None"
+                        && matches!(rule.operation, ItemOperation::Remove)
+                        && (rule.path.matches(&path, &key) || rule.path.matches(&directory, &key))
+                });
+        }
+
+        let mut includes = !default_excluded;
+        for rule in &self.item_rules {
+            if rule.kind != item_kind || !rule.path.matches(&path, &key) {
+                continue;
+            }
+            match &rule.operation {
+                ItemOperation::Include(excludes) => {
+                    includes |= !excludes.iter().any(|exclude| exclude.matches(&path, &key));
+                }
+                ItemOperation::Remove => includes = false,
+            }
+        }
+        !includes
+    }
+
     fn includes_item(&self, path: &Path, folder: bool) -> bool {
         let Some(path) = path.to_str() else {
             return false;
@@ -219,6 +253,7 @@ pub(crate) fn parse_project(source: &str) -> Result<DotnetProject> {
     let mut legacy = true;
     let mut references = Vec::new();
     let mut assembly_references = Vec::new();
+    let mut package_references = Vec::new();
     let mut all_literal_paths = HashSet::new();
     let mut literal_items = HashSet::new();
     let mut item_rules = Vec::new();
@@ -240,12 +275,13 @@ pub(crate) fn parse_project(source: &str) -> Result<DotnetProject> {
         }
 
         let include = attribute(element, "Include")?;
-        if name == "ProjectReference" || name == "Reference" {
-            let destination = if name == "ProjectReference" {
-                &mut references
-            } else {
-                &mut assembly_references
-            };
+        let destination = match name {
+            "ProjectReference" => Some(&mut references),
+            "Reference" => Some(&mut assembly_references),
+            "PackageReference" => Some(&mut package_references),
+            _ => None,
+        };
+        if let Some(destination) = destination {
             destination.extend(item_specs(include.as_deref()).map(str::to_owned));
             return Ok(());
         }
@@ -299,6 +335,7 @@ pub(crate) fn parse_project(source: &str) -> Result<DotnetProject> {
         legacy,
         references,
         assembly_references,
+        package_references,
         included_directories: HashSet::new(),
         literal_items,
         item_rules,
@@ -673,12 +710,13 @@ fn lexical_path(path: &Path) -> PathBuf {
 }
 
 pub(super) fn relative_path(project_file: &Path, target: &Path) -> Result<PathBuf> {
+    let project_file = SanitizedPath::new(project_file).as_path();
     let base = lexical_path(
         project_file
             .parent()
             .context("The project has no parent directory")?,
     );
-    let target = lexical_path(target);
+    let target = lexical_path(SanitizedPath::new(target).as_path());
     let mut base_components = base.components().peekable();
     let mut target_components = target.components().peekable();
     while let (Some(base), Some(target)) = (base_components.peek(), target_components.peek()) {
@@ -710,6 +748,7 @@ pub(super) fn relative_path(project_file: &Path, target: &Path) -> Result<PathBu
 }
 
 pub(super) fn path_key(path: &Path) -> String {
+    let path = SanitizedPath::new(path).as_path();
     path_match_key(normalize_item_path(&path.to_string_lossy()))
 }
 
